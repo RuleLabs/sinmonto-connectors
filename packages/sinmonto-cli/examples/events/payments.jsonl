@@ -1,0 +1,4 @@
+{"entity_id": "order-1001", "fact": {"type": "payment", "payload": {"amount": 49.90, "country": "FR"}}}
+{"entity_id": "order-1002", "fact": {"type": "payment", "payload": {"amount": 1000.10, "country": "BJ"}}}
+{"entity_id": "order-1003", "fact": {"type": "payment", "payload": {"amount": 25000, "country": "DE"}}}
+{"entity_id": "order-1004", "fact": {"type": "payment", "payload": {"amount": 10, "country": "XX"}}}

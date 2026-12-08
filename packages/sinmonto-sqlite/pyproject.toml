@@ -1,0 +1,38 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "sinmonto-sqlite"
+version = "0.1.0"
+description = "Durable SQLite stores (contexts and facts) for the sinmonto decision engine, standard library only."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Clarel Gnimadi" }]
+keywords = ["sinmonto", "sqlite", "persistence", "decision-engine", "rules-engine", "event-driven"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Database",
+    "Topic :: Software Development :: Libraries",
+    "Typing :: Typed",
+]
+# Standard library only, plus the engine it stores data for.
+dependencies = ["sinmonto>=0.1.0,<0.2"]
+
+[project.urls]
+Repository = "https://github.com/RuleLabs/sinmonto-connectors"
+Issues = "https://github.com/RuleLabs/sinmonto-connectors/issues"
+sinmonto = "https://github.com/RuleLabs/sinmonto"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sinmonto_sqlite"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/sinmonto_sqlite", "README.md", "README.fr.md", "LICENSE", "pyproject.toml"]

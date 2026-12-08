@@ -1,0 +1,4 @@
+{
+  "entity_id": "sensor-12",
+  "fact": {"type": "reading", "payload": {"celsius": 91, "zone": "boiler"}}
+}

@@ -1,0 +1,124 @@
+name: publish to PyPI
+
+# Manual trigger only ("Run workflow" button): a PyPI release cannot be
+# undone once made, so an explicit action each time is safer than an
+# automatic trigger on a push or a tag.
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: Package to publish
+        type: choice
+        required: true
+        default: all
+        options:
+          - all
+          - sinmonto-sqlite
+          - sinmonto-mcp
+          - sinmonto-cli
+
+permissions:
+  contents: read
+
+jobs:
+  # Build the three packages once; the publish jobs upload these exact files.
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build tools
+        run: python -m pip install --upgrade pip build twine
+
+      - name: Build sdists and wheels
+        run: |
+          python -m build packages/sinmonto-sqlite --outdir dist
+          python -m build packages/sinmonto-mcp --outdir dist
+          python -m build packages/sinmonto-cli --outdir dist
+
+      - name: Check artifacts before upload
+        run: |
+          twine check --strict dist/*
+          sha256sum dist/*
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  # Trusted publishing (OpenID Connect): PyPI trusts this workflow of this
+  # repository and issues a short-lived upload token for each job. No API
+  # token is stored in the repository secrets. Each package has its own
+  # GitHub environment, named in its PyPI trusted publisher, so that each
+  # job can only publish its own package.
+  publish-sinmonto-sqlite:
+    needs: build
+    if: inputs.package == 'all' || inputs.package == 'sinmonto-sqlite'
+    runs-on: ubuntu-latest
+    environment: pypi-sinmonto-sqlite
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install twine
+        # twine 7.0 or later supports trusted publishing.
+        run: python -m pip install "twine>=7.0"
+      - name: Publish sinmonto-sqlite to PyPI (trusted publishing)
+        run: twine upload --non-interactive dist/sinmonto_sqlite-*
+
+  publish-sinmonto-mcp:
+    needs: build
+    if: inputs.package == 'all' || inputs.package == 'sinmonto-mcp'
+    runs-on: ubuntu-latest
+    environment: pypi-sinmonto-mcp
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install twine
+        # twine 7.0 or later supports trusted publishing.
+        run: python -m pip install "twine>=7.0"
+      - name: Publish sinmonto-mcp to PyPI (trusted publishing)
+        run: twine upload --non-interactive dist/sinmonto_mcp-*
+
+  publish-sinmonto-cli:
+    needs: build
+    if: inputs.package == 'all' || inputs.package == 'sinmonto-cli'
+    runs-on: ubuntu-latest
+    environment: pypi-sinmonto-cli
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install twine
+        # twine 7.0 or later supports trusted publishing.
+        run: python -m pip install "twine>=7.0"
+      - name: Publish sinmonto-cli to PyPI (trusted publishing)
+        run: twine upload --non-interactive dist/sinmonto_cli-*

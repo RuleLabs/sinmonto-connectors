@@ -1,0 +1,48 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "sinmonto-mcp"
+version = "0.1.0"
+description = "A policy guard for the tool calls of AI agents over MCP: sinmonto rules decide, the guard executes."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Clarel Gnimadi" }]
+keywords = ["sinmonto", "mcp", "model-context-protocol", "ai-agents", "guardrails", "policy", "audit"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
+]
+# The MCP range is the one tested in CI (lowest and latest versions).
+dependencies = [
+    "sinmonto>=0.1.0,<0.2",
+    "mcp>=2.1.0,<3",
+]
+
+[project.optional-dependencies]
+sqlite = ["sinmonto-sqlite>=0.1.0,<0.2"]
+
+[project.scripts]
+sinmonto-mcp = "sinmonto_mcp._cli:main"
+
+[project.urls]
+Repository = "https://github.com/RuleLabs/sinmonto-connectors"
+Issues = "https://github.com/RuleLabs/sinmonto-connectors/issues"
+sinmonto = "https://github.com/RuleLabs/sinmonto"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sinmonto_mcp"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/sinmonto_mcp", "examples", "README.md", "README.fr.md", "SECURITY.md",
+           "LICENSE", "pyproject.toml"]

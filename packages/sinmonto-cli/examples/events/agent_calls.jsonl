@@ -1,0 +1,4 @@
+{"entity_id": "agent-1", "fact": {"type": "tool_call", "payload": {"tool": "read_file", "path": "/etc/hosts"}}}
+{"entity_id": "agent-1", "fact": {"type": "tool_call", "payload": {"tool": "write_file", "path": "/workspace/notes.md"}}}
+{"entity_id": "agent-1", "fact": {"type": "tool_call", "payload": {"tool": "write_file", "path": "/workspace/../etc/passwd"}}}
+{"entity_id": "agent-1", "fact": {"type": "tool_call", "payload": {"tool": "run_command", "command": "ls"}}}

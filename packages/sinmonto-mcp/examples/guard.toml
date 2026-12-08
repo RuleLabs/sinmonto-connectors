@@ -1,0 +1,32 @@
+# sinmonto-mcp configuration example: a filesystem MCP server behind the guard.
+# Relative paths are resolved against the directory of this file.
+
+[policy]
+path = "policies/workdir_writes.py"
+default_verdict = "deny"            # "deny" (default), "allow" or "require_approval"
+
+[policy.settings]                   # passed as is to register(engine, settings)
+workdir = "/home/me/project"
+
+[session]
+entity_id = "my-coding-agent"       # the entity whose context holds the session state
+
+[state]
+backend = "memory"                  # "memory" (default) or "sqlite" (pip install 'sinmonto-mcp[sqlite]')
+# path = "sinmonto-mcp-state.db"    # required with backend = "sqlite"
+
+[audit]
+path = "sinmonto-mcp-audit.jsonl"   # required: one JSON line per decision
+redact_arguments = true             # default: argument values are not written
+max_records = 10000                 # default: records per file, one archive (audit.jsonl.1)
+max_age_days = 30                   # default: older records are removed
+
+[approval]
+timeout_seconds = 120
+
+[[upstream]]
+name = "filesystem"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "/home/me/project"]
+# env = { SOME_VARIABLE = "value" }  # added to a minimal environment (PATH, HOME...)
+# prefix = "fs_"                     # exposed tool names become fs_<name>

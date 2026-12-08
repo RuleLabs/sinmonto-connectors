@@ -1,0 +1,75 @@
+name: ci
+
+# Build, check and test both packages. No publication step: nothing is
+# uploaded anywhere from this workflow.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# sinmonto (sinmonto>=0.1.0,<0.2) is installed from PyPI as a dependency of
+# the wheels and sdists.
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13"]
+        mcp: ["lowest", "latest"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Build sdist and wheel, twine check
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build packages/sinmonto-sqlite --outdir dist
+          python -m build packages/sinmonto-mcp --outdir dist
+          python -m build packages/sinmonto-cli --outdir dist
+          twine check --strict dist/*
+          ls -l dist
+
+      - name: Install the wheels in a fresh virtual environment
+        run: |
+          python -m venv /tmp/fresh
+          /tmp/fresh/bin/python -m pip install --upgrade pip
+          /tmp/fresh/bin/pip install dist/sinmonto_sqlite-*.whl dist/sinmonto_mcp-*.whl dist/sinmonto_cli-*.whl
+          if [ "${{ matrix.mcp }}" = "lowest" ]; then
+            /tmp/fresh/bin/pip install "mcp==2.1.0"
+          fi
+          /tmp/fresh/bin/pip list | grep -Ei "^(sinmonto|mcp) "
+          /tmp/fresh/bin/sinmonto-mcp --version
+          /tmp/fresh/bin/sinmonto --version
+
+      - name: Test sinmonto-sqlite (installed wheel)
+        working-directory: packages/sinmonto-sqlite/tests
+        run: /tmp/fresh/bin/python -m unittest -v
+
+      - name: Test sinmonto-mcp (installed wheel)
+        working-directory: packages/sinmonto-mcp/tests
+        run: /tmp/fresh/bin/python -m unittest -v
+
+      - name: Test sinmonto-cli (installed wheel; the Node.js example must run)
+        working-directory: packages/sinmonto-cli/tests
+        env:
+          SINMONTO_REQUIRE_NODE: "1"
+        run: |
+          node --version
+          /tmp/fresh/bin/python -m unittest -v
+
+      - name: Install the sdists in another fresh virtual environment
+        if: matrix.mcp == 'latest'
+        run: |
+          python -m venv /tmp/fresh-sdist
+          /tmp/fresh-sdist/bin/python -m pip install --upgrade pip
+          /tmp/fresh-sdist/bin/pip install dist/sinmonto_sqlite-*.tar.gz dist/sinmonto_mcp-*.tar.gz dist/sinmonto_cli-*.tar.gz
+          /tmp/fresh-sdist/bin/python -c "import sinmonto_sqlite, sinmonto_mcp, sinmonto_cli; print(sinmonto_sqlite.__version__, sinmonto_mcp.__version__, sinmonto_cli.__version__)"
