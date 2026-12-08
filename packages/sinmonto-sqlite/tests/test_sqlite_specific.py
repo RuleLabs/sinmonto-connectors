@@ -6,6 +6,8 @@ import os
 import shutil
 import sqlite3
 import tempfile
+import threading
+import time
 import unittest
 from decimal import Decimal
 from uuid import uuid4
@@ -158,6 +160,50 @@ class SQLiteSpecificTest(unittest.TestCase):
         store.save(_ctx(1))  # usable again once the lock is released
         self.assertEqual(store.get_latest("e1").version, 1)
         store.close()
+
+    def test_open_waits_for_a_lock_held_while_switching_to_wal(self) -> None:
+        # SQLite does not call its busy handler for the switch to WAL. Before
+        # the retry, opening a file while another connection held the write
+        # lock failed at once with "database is locked" (seen when several
+        # processes opened the same new file together).
+        other = sqlite3.connect(self.path, isolation_level=None,
+                                check_same_thread=False)
+        other.execute("CREATE TABLE application_table (x)")
+        other.execute("BEGIN IMMEDIATE")
+        release = threading.Timer(0.3, lambda: other.execute("ROLLBACK"))
+        release.start()
+        try:
+            started = time.monotonic()
+            store = SQLiteContextStore(self.path, busy_timeout=10)
+            waited = time.monotonic() - started
+        finally:
+            release.join()
+            other.close()
+        self.assertGreaterEqual(waited, 0.2)
+        store.save(_ctx(1))
+        self.assertEqual(store.get_latest("e1").version, 1)
+        store.close()
+        check = sqlite3.connect(self.path)
+        try:
+            self.assertEqual(check.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+        finally:
+            check.close()
+
+    def test_open_gives_up_after_busy_timeout_while_switching_to_wal(self) -> None:
+        other = sqlite3.connect(self.path, isolation_level=None)
+        other.execute("CREATE TABLE application_table (x)")
+        other.execute("BEGIN IMMEDIATE")
+        try:
+            started = time.monotonic()
+            with self.assertRaises(BackendError) as caught:
+                SQLiteFactStore(self.path, busy_timeout=0.3)
+            elapsed = time.monotonic() - started
+            self.assertIsInstance(caught.exception.__cause__, sqlite3.OperationalError)
+        finally:
+            other.execute("ROLLBACK")
+            other.close()
+        self.assertGreaterEqual(elapsed, 0.25)
+        self.assertLess(elapsed, 5)
 
     def test_newer_schema_version_is_refused(self) -> None:
         SQLiteContextStore(self.path).close()

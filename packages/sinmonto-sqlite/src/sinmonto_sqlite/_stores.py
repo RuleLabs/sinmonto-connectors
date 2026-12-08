@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from decimal import Decimal
 from typing import Any, Iterator
@@ -66,6 +67,15 @@ CREATE TABLE IF NOT EXISTS sinmonto_fact_counts (
 """
 
 
+def _is_busy(exc: sqlite3.OperationalError) -> bool:
+    """True if SQLite reported SQLITE_BUSY or SQLITE_LOCKED."""
+    code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(code, int):
+        return code & 0xFF in (5, 6)  # SQLITE_BUSY, SQLITE_LOCKED
+    message = str(exc).lower()
+    return "locked" in message or "busy" in message
+
+
 class _Database:
     """One SQLite connection, guarded by a thread lock.
 
@@ -98,7 +108,7 @@ class _Database:
         self._conn = conn
         try:
             conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout * 1000)}")
-            conn.execute(f"PRAGMA journal_mode = {journal_mode}").fetchone()
+            self._set_journal_mode(journal_mode, float(busy_timeout))
             self._init_schema()
         except BaseException as exc:
             conn.close()
@@ -108,6 +118,33 @@ class _Database:
                     f"cannot open SQLite database {self._path!r}: {exc}"
                 ) from exc
             raise
+
+    def _set_journal_mode(self, journal_mode: str, busy_timeout: float) -> None:
+        """Switch the journal mode, retrying while another connection is busy.
+
+        SQLite does not call its busy handler when a switch to or from WAL
+        meets a lock held by another connection: the switch fails at once
+        with "database is locked", for example when several processes open
+        the same new file at the same moment. The switch is retried until
+        ``busy_timeout`` has elapsed. The mode is stored in the database
+        file, so a database already in the requested mode is left as it is.
+        """
+        conn = self._conn
+        assert conn is not None
+        deadline = time.monotonic() + busy_timeout
+        delay = 0.005
+        while True:
+            try:
+                current = conn.execute("PRAGMA journal_mode").fetchone()[0]
+                if str(current).lower() != journal_mode:
+                    conn.execute(f"PRAGMA journal_mode = {journal_mode}").fetchone()
+                return
+            except sqlite3.OperationalError as exc:
+                remaining = deadline - time.monotonic()
+                if not _is_busy(exc) or remaining <= 0:
+                    raise
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, 0.1)
 
     def _init_schema(self) -> None:
         conn = self._conn
