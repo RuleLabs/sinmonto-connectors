@@ -2,22 +2,26 @@
 
 from __future__ import annotations
 
-import collections
-import datetime
-import enum
+import dataclasses
+import decimal
 import multiprocessing
 import threading
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Callable
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 from sinmonto import (
     BackendError,
     ContextStore,
     DecisionEngine,
+    Effect,
     Fact,
     FactStore,
+    Field,
     FrozenContext,
+    InMemoryContextStore,
+    InMemoryFactStore,
     ManualClock,
     Signal,
     StaleContextError,
@@ -27,7 +31,6 @@ from sinmonto import (
 from ._compare import assert_typed_equal
 
 _FIXED_UUID = UUID("12345678-1234-5678-1234-567812345678")
-SECRET = "SECRET-VALUE-8f3a"
 
 
 def _nested(depth: int) -> Any:
@@ -38,8 +41,10 @@ def _nested(depth: int) -> Any:
 
 
 def rich_values() -> dict[Any, Any]:
-    """A mapping with every supported type and edge cases, nested at most
-    100 container levels deep in total (the Core's limit)."""
+    """A mapping with every type of the sinmonto value universe and edge
+    cases, nested at most 100 container levels deep in total (the core's
+    limit)."""
+    reused = Fact(uuid4(), "e", "t", {"s": {"r1", "r2"}}, Decimal(0)).payload["s"]
     return {
         "none": None,
         "true": True,
@@ -81,37 +86,21 @@ def rich_values() -> dict[Any, Any]:
         frozenset({1}): "frozenset key",
         _FIXED_UUID: "uuid key",
         "deep": _nested(99),
-    }
-
-
-class _Color(enum.IntEnum):
-    RED = 1
-
-
-_Point = collections.namedtuple("_Point", "x y")
-
-
-class _Opaque:
-    def __repr__(self) -> str:
-        return SECRET
-
-
-class _Text(str):
-    pass
-
-
-def unsupported_values() -> dict[str, Any]:
-    """Values the SQLite stores must refuse (their type would be lost)."""
-    return {
-        "date": datetime.date(2026, 12, 5),
-        "datetime": datetime.datetime(2026, 12, 5, 12, 0),
-        "user object": _Opaque(),
-        "IntEnum": _Color.RED,
-        "namedtuple": _Point(1, 2),
-        "complex": 1 + 2j,
-        "bytearray": bytearray(b"x"),
-        "str subclass": _Text(SECRET),
-        "huge int": 10**5000,
+        "date": date(2026, 12, 11),
+        "date_min": date(1, 1, 1),
+        "utc": datetime(2026, 12, 11, 10, 30, tzinfo=timezone.utc),
+        "offset": datetime(2026, 12, 11, 10, 30, 0, 123456,
+                           tzinfo=timezone(timedelta(hours=5, minutes=30))),
+        "offset_seconds": datetime(2026, 1, 1, tzinfo=timezone(timedelta(hours=-1, seconds=-5))),
+        date(2000, 1, 1): "date key",
+        datetime(2000, 1, 1, tzinfo=timezone.utc): "datetime key",
+        "\udc80": "lone surrogate key",
+        "nul\x00key": "NUL in a key",
+        "big_bound": 2**2000 - 1,
+        "dec_snan": Decimal("sNaN7"),
+        "dec_big_exp": Decimal("1E+999999"),
+        "reused_set": {reused: "a set read from a payload, used as a key"},
+        "set_of_reused": {reused},
     }
 
 
@@ -136,6 +125,92 @@ def _fact(entity_id: str = "e1", ts: str = "1", payload: dict | None = None,
         timestamp=Decimal(ts),
         causality=(),
     )
+
+
+#: Identifiers that a store must keep exactly, each distinct from the others.
+#: They catch what a backend commonly does to text: cut it at a NUL, fold
+#: case or accents, ignore a trailing space, normalize Unicode (NFC), replace
+#: a lone surrogate (it has no UTF-8 form) with "?" or drop it, and join a
+#: surrogate pair written as two code points into one character.
+ODD_IDENTIFIERS = (
+    "é-ü-\U0001f600",
+    "a", "a\x00b", "A", "a ",
+    "e", "\u00e9", "e\u0301",
+    "?", "\ud800", "\udfff", "x", "x\udcff",
+    "\ud83d\ude00",
+)
+
+
+_T0 = Decimal("1767225600")
+_PLUS_TWO = timezone(timedelta(hours=2))
+
+
+def cascade_engine(context_store: ContextStore | None = None,
+                   fact_store: FactStore | None = None) -> DecisionEngine:
+    """An engine whose cascade crosses three entities (an order reserves
+    stock, low stock alerts operations) and writes sets, frozensets, a set
+    read from a payload used as a key, dates, datetimes with an offset,
+    Decimals, tuples and lists into the contexts."""
+    engine = DecisionEngine(
+        clock=ManualClock(_T0),
+        context_store=context_store if context_store is not None else InMemoryContextStore(),
+        fact_store=fact_store if fact_store is not None else InMemoryFactStore(),
+    )
+
+    @rule(name="order_placed", priority=10, on={"order"}, condition=Field("qty") > 0,
+          engine=engine)
+    def order_placed(ctx: Any, fact: Fact) -> Any:
+        skus = ctx.get("skus", set())
+        skus.add(fact.payload["sku"])
+        derived = Fact(uuid5(fact.fact_id, "reserve"), "warehouse", "reserve",
+                       {"qty": fact.payload["qty"], "sku": fact.payload["sku"]},
+                       fact.timestamp, (fact.fact_id,))
+        return [
+            {"orders": ctx.get("orders", 0) + 1, "skus": skus, "last_day": fact.payload["day"],
+             "by_tags": {fact.payload["tags"]: fact.payload["qty"]}},
+            Signal(uuid5(fact.fact_id, "reserve-signal"), derived, "reserve", fact.timestamp),
+        ]
+
+    @rule(name="reserve_stock", priority=5, on={"reserve"}, engine=engine)
+    def reserve_stock(ctx: Any, fact: Fact) -> Any:
+        sku = fact.payload["sku"]
+        stock = dict(ctx.get("stock", {"A": Decimal("3.0"), "B": Decimal("1")}))
+        stock[sku] -= fact.payload["qty"]
+        out: list[Any] = [{"stock": stock,
+                           "history": ctx.get("history", []) + [(sku, fact.payload["qty"])]}]
+        if stock[sku] < 1:
+            alert = Fact(uuid5(fact.fact_id, "alert"), "ops", "low_stock",
+                         {"sku": sku, "left": stock[sku],
+                          "at": datetime(2026, 1, 1, 8, 0, tzinfo=_PLUS_TWO)},
+                         fact.timestamp, (fact.fact_id,))
+            out.append(Signal(uuid5(fact.fact_id, "alert-signal"), alert, "low_stock",
+                              fact.timestamp))
+        return out
+
+    @rule(name="alert_ops", on={"low_stock"}, condition=Field("left") < 1, engine=engine)
+    def alert_ops(ctx: Any, fact: Fact) -> Any:
+        alerts = list(ctx.get("alerts", [])) + [fact.payload["sku"]]
+        return [Effect("NOTIFY", {"sku": fact.payload["sku"], "at": fact.payload["at"]},
+                       "alert_ops"),
+                {"alerts": alerts, "alerted": frozenset(alerts), "when": fact.payload["at"]}]
+
+    engine.compile()
+    return engine
+
+
+def cascade_signals() -> list[Signal]:
+    """Signals for ``cascade_engine``: five orders of one customer."""
+    rows = [("A", 1, {"x"}), ("B", 1, {"y", "z"}), ("A", 2, {"x"}), ("A", 0, set()),
+            ("B", 1, {"y"})]
+    out = []
+    for i, (sku, qty, tags) in enumerate(rows):
+        fact = Fact(UUID(int=i + 1), "customer-1", "order",
+                    {"sku": sku, "qty": qty, "tags": tags, "day": date(2026, 12, i + 1)}, _T0)
+        out.append(Signal(UUID(int=100 + i), fact, "order", _T0))
+    return out
+
+
+CASCADE_ENTITIES = ("customer-1", "warehouse", "ops")
 
 
 class _Base:
@@ -173,6 +248,33 @@ def _process_save_race(factory: Callable[..., Any], args: tuple, kwargs: dict,
         close = getattr(store, "close", None)
         if close:
             close()
+
+
+def _process_save_all_race(factory: Callable[..., Any], args: tuple, kwargs: dict,
+                           barrier: Any, rounds: int, results: Any, worker: int) -> None:
+    store = factory(*args, **kwargs)
+    try:
+        for r in range(rounds):
+            barrier.wait(timeout=60)
+            try:
+                store.save_all(_pair(r, worker))
+                results.put((r, worker, "saved"))
+            except StaleContextError:
+                results.put((r, worker, "stale"))
+            except Exception as exc:  # reported to the parent
+                results.put((r, worker, f"error: {type(exc).__name__}: {exc}"))
+    finally:
+        close = getattr(store, "close", None)
+        if close:
+            close()
+
+
+def _pair(r: int, worker: int) -> list[FrozenContext]:
+    """The contexts of one evaluation that touches two entities. Workers of
+    a round overlap on one entity only when the round is even, so that both
+    shapes of conflict are raced."""
+    second = f"pair-{r}-b" if r % 2 == 0 else f"pair-{r}-b-{worker}"
+    return [_ctx(f"pair-{r}-a", 1, {"worker": worker}), _ctx(second, 1, {"worker": worker})]
 
 
 class ContextStoreConformance(_Base):
@@ -279,17 +381,144 @@ class ContextStoreConformance(_Base):
         self.assertEqual(seen, [("set", "frozenset")])
         self.assertEqual(set(store.get_latest("e1").values["tags"]), {"a", "b"})
 
-    def test_ctx_unsupported_value_is_refused_without_loss(self) -> None:
-        self._require("rejects_unsupported")
+    def test_ctx_odd_identifiers_are_kept_exactly(self) -> None:
         store = self.make_context_store()
-        store.save(_ctx("e1", 1, {"n": "kept"}))
-        for label, value in unsupported_values().items():
-            with self.subTest(label):
-                with self.assertRaises(BackendError) as caught:
-                    store.save(_ctx("e1", 2, {"bad": [value]}))
-                self.assertNotIn(SECRET, str(caught.exception))
-                got = store.get_latest("e1")
-                self.assertEqual((got.version, dict(got.values)), (1, {"n": "kept"}))
+        for i, entity in enumerate(ODD_IDENTIFIERS):
+            store.save(_ctx(entity, i + 1, {"i": i}))
+        for i, entity in enumerate(ODD_IDENTIFIERS):
+            with self.subTest(entity=entity):
+                got = store.get_latest(entity)
+                self.assertEqual((got.entity_id, got.version, dict(got.values)),
+                                 (entity, i + 1, {"i": i}))
+        self.assertIsNone(store.get_latest("\U0001f600"))  # not "\ud83d\ude00"
+
+    # -- save_all: the contexts of one evaluation, all or nothing ----------------
+
+    def test_ctx_save_all_saves_every_context(self) -> None:
+        store = self.make_context_store()
+        store.save_all([_ctx("a", 1, {"n": "a"}), _ctx("b", 4, {"n": "b"}),
+                        _ctx("c", 1, {"n": "c"})])
+        self.assertEqual([(store.get_latest(e).version, dict(store.get_latest(e).values))
+                          for e in "abc"], [(1, {"n": "a"}), (4, {"n": "b"}), (1, {"n": "c"})])
+        store.save_all((_ctx("a", 2), _ctx("b", 5)))  # any sequence
+        self.assertEqual((store.get_latest("a").version, store.get_latest("b").version), (2, 5))
+
+    def test_ctx_save_all_is_all_or_nothing(self) -> None:
+        store = self.make_context_store()
+        store.save_all([_ctx("a", 1, {"n": "a1"}), _ctx("b", 3, {"n": "b3"})])
+        for later in ([_ctx("a", 2), _ctx("b", 2)], [_ctx("b", 3), _ctx("a", 2)]):
+            with self.subTest([c.entity_id for c in later]):
+                with self.assertRaises(StaleContextError) as caught:
+                    store.save_all(later + [_ctx("new", 1)])
+                err = caught.exception
+                self.assertIs(type(err), StaleContextError)  # never wrapped
+                self.assertEqual((err.entity_id, err.stored_version), ("b", 3))
+                self.assertEqual(dict(store.get_latest("a").values), {"n": "a1"})
+                self.assertEqual(store.get_latest("a").version, 1)
+                self.assertIsNone(store.get_latest("new"))
+
+    def test_ctx_save_all_refuses_two_contexts_of_one_entity(self) -> None:
+        store = self.make_context_store()
+        with self.assertRaises(ValueError):
+            store.save_all([_ctx("a", 1), _ctx("b", 1), _ctx("a", 2)])
+        self.assertIsNone(store.get_latest("a"))
+        self.assertIsNone(store.get_latest("b"))
+
+    def test_ctx_save_all_refuses_other_objects(self) -> None:
+        store = self.make_context_store()
+        for bad in ([_ctx("a", 1), {"entity_id": "b"}], [_ctx("a", 1), None]):
+            with self.assertRaises(TypeError):
+                store.save_all(bad)  # type: ignore[list-item]
+        self.assertIsNone(store.get_latest("a"))
+
+    def test_ctx_save_all_of_nothing_writes_nothing(self) -> None:
+        store = self.make_context_store()
+        store.save_all([])
+        store.save_all(())
+        self.assertIsNone(store.get_latest("a"))
+
+    def test_ctx_threads_racing_on_save_all_one_wins_whole(self) -> None:
+        store = self.make_context_store()
+        workers, rounds = 8, 20
+        barrier = threading.Barrier(workers)
+        outcomes: list[tuple[int, int, str]] = []
+        lock = threading.Lock()
+
+        def work(worker: int) -> None:
+            for r in range(rounds):
+                barrier.wait(timeout=60)
+                try:
+                    store.save_all(_pair(r, worker))
+                    result = "saved"
+                except StaleContextError:
+                    result = "stale"
+                with lock:
+                    outcomes.append((r, worker, result))
+
+        threads = [threading.Thread(target=work, args=(w,)) for w in range(workers)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=120)
+        self._check_pair_race(store, outcomes, workers, rounds)
+
+    def test_ctx_processes_racing_on_save_all_one_wins_whole(self) -> None:
+        self._require("multiprocess")
+        factory, args, kwargs = self.process_factory()
+        mp = multiprocessing.get_context("spawn")
+        workers, rounds = 4, 20
+        barrier = mp.Barrier(workers)
+        results = mp.Queue()
+        procs = [
+            mp.Process(target=_process_save_all_race,
+                       args=(factory, args, kwargs, barrier, rounds, results, w))
+            for w in range(workers)
+        ]
+        for p in procs:
+            p.start()
+        outcomes = [results.get(timeout=120) for _ in range(workers * rounds)]
+        for p in procs:
+            p.join(timeout=60)
+            self.assertEqual(p.exitcode, 0)
+        store = self.make_context_store()
+        self._check_pair_race(store, outcomes, workers, rounds)
+
+    def _check_pair_race(self, store: ContextStore, outcomes: list, workers: int,
+                         rounds: int) -> None:
+        errors = [o for o in outcomes if o[2] not in ("saved", "stale")]
+        self.assertEqual(errors, [])
+        self.assertEqual(len(outcomes), workers * rounds)
+        for r in range(rounds):
+            winners = [w for (rr, w, res) in outcomes if rr == r and res == "saved"]
+            self.assertEqual(len(winners), 1, f"round {r}: winners {winners}")
+            # the winner's two contexts are both there: no mixed or partial write
+            for ctx in _pair(r, winners[0]):
+                got = store.get_latest(ctx.entity_id)
+                self.assertEqual(got.values["worker"], winners[0], f"round {r}")
+            if r % 2:  # the second entities of the losers were never written
+                for w in range(workers):
+                    if w != winners[0]:
+                        self.assertIsNone(store.get_latest(f"pair-{r}-b-{w}"))
+
+    # -- with the engine ---------------------------------------------------
+
+    def test_ctx_engine_decisions_match_the_in_memory_store(self) -> None:
+        # Same rules, same signals: every decision (trace_id included, it is
+        # deterministic) and every saved context are identical. A persistent
+        # store is closed and reopened halfway, with a new engine.
+        store = self.make_context_store()
+        reference = InMemoryContextStore()
+        tested, expected = cascade_engine(store), cascade_engine(reference)
+        for i, signal in enumerate(cascade_signals()):
+            if i == 2 and "persistent" in self.capabilities:
+                store = self.reopen_context_store(store)
+                tested = cascade_engine(store)
+            got, want = tested.evaluate(signal), expected.evaluate(signal)
+            assert_typed_equal(self, dataclasses.asdict(got), dataclasses.asdict(want))
+        self.assertEqual(max(len(d.trace.hops) for d in [got, want]), 3)
+        for entity in CASCADE_ENTITIES:
+            with self.subTest(entity):
+                assert_typed_equal(self, store.get_latest(entity), reference.get_latest(entity))
 
     # -- namespaces, persistence -------------------------------------------
 
@@ -382,7 +611,8 @@ class ContextStoreConformance(_Base):
     def test_ctx_backend_failure_raises_backend_error_with_cause(self) -> None:
         self._require("backend_errors")
         store = self.make_broken_context_store()
-        for call in (lambda: store.get_latest("e1"), lambda: store.save(_ctx("e1", 1))):
+        for call in (lambda: store.get_latest("e1"), lambda: store.save(_ctx("e1", 1)),
+                     lambda: store.save_all([_ctx("e1", 1), _ctx("e2", 1)])):
             with self.assertRaises(BackendError) as caught:
                 call()
             self.assertIsNotNone(caught.exception.__cause__)
@@ -493,17 +723,46 @@ class FactStoreConformance(_Base):
         assert_typed_equal(self, store.get(fact.fact_id), fact)
         assert_typed_equal(self, store.query("e1")[0], fact)
 
-    def test_fact_unsupported_value_is_refused_without_loss(self) -> None:
-        self._require("rejects_unsupported")
+    def test_fact_odd_identifiers_are_kept_exactly(self) -> None:
         store = self.make_fact_store()
-        kept = _fact("e1", "1")
-        store.append(kept)
-        for label, value in unsupported_values().items():
-            with self.subTest(label):
-                with self.assertRaises(BackendError) as caught:
-                    store.append(_fact("e1", "2", {"bad": {"x": value}}))
-                self.assertNotIn(SECRET, str(caught.exception))
-                self.assertEqual(store.query("e1"), (kept,))
+        facts = [Fact(uuid4(), name, name, {"i": i}, Decimal(i))
+                 for i, name in enumerate(ODD_IDENTIFIERS)]
+        for f in facts:
+            store.append(f)
+        for f in facts:
+            with self.subTest(entity=f.entity_id):
+                assert_typed_equal(self, store.get(f.fact_id), f)
+                self.assertEqual(store.query(f.entity_id), (f,))
+        self.assertEqual(store.query("\U0001f600"), ())  # not "\ud83d\ude00"
+
+    def test_fact_query_bounds_are_checked(self) -> None:
+        store = self.make_fact_store()
+        fact = _fact("e1", "5")
+        store.append(fact)
+        self.assertEqual(store.query("e1", since=5, until=5), (fact,))  # int bounds
+        for bad in (1.5, "5", True, Decimal("NaN")):
+            with self.subTest(bad=bad):
+                with self.assertRaises((TypeError, ValueError)):
+                    store.query("e1", since=bad)
+                with self.assertRaises((TypeError, ValueError)):
+                    store.query("e1", until=bad)
+        for bad in (Decimal("Infinity"), Decimal("-Infinity"), Decimal("sNaN")):
+            with self.assertRaises(ValueError):
+                store.query("e1", since=bad)
+
+    def test_fact_engine_appends_the_same_facts_as_the_in_memory_store(self) -> None:
+        store = self.make_fact_store()
+        reference = InMemoryFactStore()
+        tested, expected = cascade_engine(fact_store=store), cascade_engine(fact_store=reference)
+        for signal in cascade_signals():
+            got, want = tested.evaluate(signal), expected.evaluate(signal)
+            assert_typed_equal(self, dataclasses.asdict(got), dataclasses.asdict(want))
+        for entity in CASCADE_ENTITIES:
+            with self.subTest(entity):
+                got_facts, want_facts = store.query(entity), reference.query(entity)
+                self.assertEqual(len(got_facts), len(want_facts))
+                for g, w in zip(got_facts, want_facts):
+                    assert_typed_equal(self, g, w)
 
     def test_fact_max_facts_evicts_oldest(self) -> None:
         store = self.make_fact_store(max_facts=3)
@@ -547,6 +806,22 @@ class FactStoreConformance(_Base):
         clock.set(Decimal(100))
         self.assertIsNone(store.get(edge.fact_id))
         self.assertEqual(store.query("e1"), (fresh,))
+
+    def test_fact_max_age_is_exact_whatever_the_decimal_context(self) -> None:
+        # now - max_age needs 19 digits here: a thread context with a small
+        # precision would round the cutoff and hide or keep the wrong facts.
+        self._require("max_age")
+        clock = ManualClock(Decimal("1767225600.000000001"))
+        store = self.make_fact_store(max_age=Decimal("0.000000001"), clock=clock)
+        edge, old = _fact("e1", "1767225600.000000000"), _fact("e1", "1767225599.999999999")
+        with decimal.localcontext() as ctx:
+            ctx.prec = 6
+            ctx.rounding = decimal.ROUND_UP
+            store.append(old)
+            store.append(edge)
+            self.assertEqual(store.query("e1"), (edge,))
+            self.assertIsNone(store.get(old.fact_id))
+            self.assertEqual(store.get(edge.fact_id), edge)
 
     def test_fact_max_age_requires_a_clock(self) -> None:
         self._require("max_age")

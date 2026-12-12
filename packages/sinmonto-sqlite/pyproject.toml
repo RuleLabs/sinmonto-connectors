@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sinmonto-sqlite"
-version = "0.1.0"
+version = "0.2.0"
 description = "Durable SQLite stores (contexts and facts) for the sinmonto decision engine, standard library only."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -24,7 +24,7 @@ classifiers = [
     "Typing :: Typed",
 ]
 # Standard library only, plus the engine it stores data for.
-dependencies = ["sinmonto>=0.1.0,<0.2"]
+dependencies = ["sinmonto>=0.2,<0.3"]
 
 [project.urls]
 Repository = "https://github.com/RuleLabs/sinmonto-connectors"

@@ -1,11 +1,13 @@
 """Type-aware deep comparison: ``==`` alone does not see that a tuple came
-back as a list, that ``Decimal("1.20")`` came back as ``Decimal("1.2")`` or
-that ``True`` came back as ``1``."""
+back as a list, that ``Decimal("1.20")`` came back as ``Decimal("1.2")``,
+that ``True`` came back as ``1``, or that a datetime lost its UTC offset
+(two datetimes of the same instant are ``==`` whatever their offsets)."""
 
 from __future__ import annotations
 
 import math
 from collections.abc import Mapping
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
@@ -23,7 +25,7 @@ def _kind(v: Any) -> str:
     if t is frozenset:
         return "frozenset"
     if isinstance(v, (set, frozenset)):
-        # a set, or the Core's frozen form of a set
+        # a set, or the core's frozen form of a set
         return "set"
     return f"{t.__module__}.{t.__qualname__}"
 
@@ -66,8 +68,8 @@ def typed_diff(a: Any, b: Any, path: str = "value") -> str | None:
                 return d
         return None
     if ka in ("set", "frozenset"):
-        # Elements of supported types compare by == and hash; check that each
-        # element of a has an element of b of the same type and value.
+        # Elements compare by == and hash; check that each element of a has
+        # an element of b of the same type and exact value.
         if len(a) != len(b):
             return f"{path}: size {len(a)} != {len(b)}"
         rest = list(b)
@@ -79,14 +81,18 @@ def typed_diff(a: Any, b: Any, path: str = "value") -> str | None:
             else:
                 return f"{path}: element {x!r} missing"
         return None
-    if isinstance(a, Decimal):
-        return None if str(a) == str(b) else f"{path}: {a!r} != {b!r}"
-    if isinstance(a, float):
+    if type(a) is Decimal:
+        # exact form: coefficient, exponent, sign of a zero, NaN payload
+        return None if a.as_tuple() == b.as_tuple() else f"{path}: {a!r} != {b!r}"
+    if type(a) is float:
         if math.isnan(a) and math.isnan(b):
             return None
         if a == b and math.copysign(1, a) == math.copysign(1, b):
             return None
         return f"{path}: {a!r} != {b!r}"
+    if type(a) is datetime:
+        same = a == b and a.utcoffset() == b.utcoffset() and a.isoformat() == b.isoformat()
+        return None if same else f"{path}: {a.isoformat()} != {b.isoformat()}"
     return None if a == b else f"{path}: {a!r} != {b!r}"
 
 

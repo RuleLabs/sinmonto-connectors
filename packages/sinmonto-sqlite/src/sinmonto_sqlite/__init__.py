@@ -4,22 +4,24 @@ Standard library only (``sqlite3``). Public names:
 
 - ``SQLiteContextStore``: a ``sinmonto.ContextStore``;
 - ``SQLiteFactStore``: a ``sinmonto.FactStore``;
-- ``UnsupportedValueError``: a value whose type cannot be stored;
-- ``SUPPORTED_TYPES``: the types that can be stored;
+- ``verify`` and ``UnreadableRow``: list the stored rows that cannot be read
+  back (``python -m sinmonto_sqlite verify PATH``);
 - ``SCHEMA_VERSION``: the version of the tables and stored encoding.
+
+Values are stored with ``sinmonto.codec`` (canonical format 1): every value
+of the sinmonto value universe is stored and read back exactly.
 """
 
-from ._codec import SUPPORTED_TYPES
-from ._errors import UnsupportedValueError
 from ._stores import SCHEMA_VERSION, SQLiteContextStore, SQLiteFactStore
+from ._verify import UnreadableRow, verify
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__",
     "SCHEMA_VERSION",
-    "SUPPORTED_TYPES",
     "SQLiteContextStore",
     "SQLiteFactStore",
-    "UnsupportedValueError",
+    "UnreadableRow",
+    "verify",
 ]

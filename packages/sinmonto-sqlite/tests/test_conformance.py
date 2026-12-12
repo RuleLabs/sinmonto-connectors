@@ -27,7 +27,8 @@ class InMemoryContextStoreConformance(ContextStoreConformance, unittest.TestCase
 
 
 class InMemoryFactStoreConformance(FactStoreConformance, unittest.TestCase):
-    capabilities = frozenset()
+    # every operation of the in-memory fact store holds its lock
+    capabilities = frozenset({"thread_safe_facts"})
 
     def make_fact_store(self, **options: Any) -> InMemoryFactStore:
         return InMemoryFactStore(**options)
@@ -60,8 +61,8 @@ class _SQLiteFixture:
 
 
 SQLITE_CAPABILITIES = frozenset({
-    "persistent", "namespace", "rejects_unsupported", "backend_errors",
-    "max_age", "thread_safe_facts", "multiprocess",
+    "persistent", "namespace", "backend_errors", "max_age", "thread_safe_facts",
+    "multiprocess",
 })
 
 

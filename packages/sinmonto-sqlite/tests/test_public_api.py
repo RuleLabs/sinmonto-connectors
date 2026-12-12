@@ -29,10 +29,14 @@ class PublicApiTest(unittest.TestCase):
                 "from sinmonto import Fact, _freeze\n"
                 "from sinmonto._core import Fact\n"
                 "import sinmonto._engine\n"
-                "import sinmonto\nsinmonto._context\n",
+                "import sinmonto\nsinmonto._context\n"
+                "from sinmonto.codec import encode, _enc\n"
+                "sinmonto.codec._dumps\n"
+                "from sinmonto import codec\nfrom sinmonto.codec import CodecError\n"
+                "sinmonto.codec.decode\n",
                 encoding="utf-8",
             )
-            self.assertEqual(len(sinmonto_import_violations(tmp)), 4)
+            self.assertEqual(len(sinmonto_import_violations(tmp)), 6)
         finally:
             for f in tmp.iterdir():
                 f.unlink()
@@ -55,8 +59,8 @@ class PublicApiTest(unittest.TestCase):
 
     def test_public_names(self) -> None:
         self.assertEqual(sorted(sinmonto_sqlite.__all__), sorted([
-            "__version__", "SCHEMA_VERSION", "SUPPORTED_TYPES", "SQLiteContextStore",
-            "SQLiteFactStore", "UnsupportedValueError",
+            "__version__", "SCHEMA_VERSION", "SQLiteContextStore", "SQLiteFactStore",
+            "UnreadableRow", "verify",
         ]))
 
 

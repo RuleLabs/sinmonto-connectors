@@ -93,10 +93,9 @@ def _build_engine(fact_store: Any, context_store: Any) -> DecisionEngine:
     engine = DecisionEngine(clock=ManualClock(Decimal(5)), fact_store=fact_store,
                             context_store=context_store)
 
-    @rule(name="order_placed", priority=10, condition=Field("qty") > 0, engine=engine)
+    @rule(name="order_placed", priority=10, on="order", condition=Field("qty") > 0,
+          engine=engine)
     def order_placed(ctx: Any, fact: Fact) -> Any:
-        if fact.fact_type != "order":
-            return None
         derived = Fact(uuid5(fact.fact_id, "reserve"), "warehouse", "reserve",
                        {"qty": fact.payload["qty"], "sku": fact.payload["sku"]},
                        fact.timestamp, (fact.fact_id,))
@@ -106,10 +105,9 @@ def _build_engine(fact_store: Any, context_store: Any) -> DecisionEngine:
                    fact.timestamp),
         ]
 
-    @rule(name="reserve_stock", priority=5, condition=Field("sku") != "", engine=engine)
+    @rule(name="reserve_stock", priority=5, on="reserve", condition=Field("sku") != "",
+          engine=engine)
     def reserve_stock(ctx: Any, fact: Fact) -> Any:
-        if fact.fact_type != "reserve":
-            return None
         stock = dict(ctx.get("stock", {"A": 3, "B": 1}))
         stock[fact.payload["sku"]] -= fact.payload["qty"]
         out: list[Any] = [{"stock": stock}]
@@ -121,7 +119,8 @@ def _build_engine(fact_store: Any, context_store: Any) -> DecisionEngine:
                               fact.timestamp))
         return out
 
-    @rule(name="alert_ops", condition=Field("left") < 1, engine=engine)
+    @rule(name="alert_ops", on="low_stock", condition=Field("left") < 1, emits=["NOTIFY"],
+          engine=engine)
     def alert_ops(ctx: Any, fact: Fact) -> Any:
         alerts = list(ctx.get("alerts", []))
         alerts.append(fact.payload["sku"])
@@ -141,12 +140,6 @@ def _signals() -> list[Signal]:
     return out
 
 
-def _comparable(decision: Any) -> dict:
-    data = dataclasses.asdict(decision)
-    data["trace"].pop("trace_id")  # random per evaluation, by contract
-    return data
-
-
 class CascadeEquivalenceTest(unittest.TestCase):
     def test_multi_entity_cascade_matches_in_memory_stores(self) -> None:
         tmp = tempfile.mkdtemp(prefix="sinmonto-sqlite-")
@@ -163,7 +156,9 @@ class CascadeEquivalenceTest(unittest.TestCase):
         for signal in _signals():
             expected = mem_engine.evaluate(signal)
             got = sql_engine.evaluate(signal)
-            self.assertEqual(_comparable(got), _comparable(expected))
+            # every field, trace_id included: it is derived from the inputs
+            assert_typed_equal(self, dataclasses.asdict(got), dataclasses.asdict(expected))
+            self.assertFalse(got.has_unknowns or got.has_errors)
             hops = max(hops, max((t.hop for t in got.trace.rule_traces), default=0))
         self.assertEqual(hops, 2)  # the cascade did reach a third entity
 
@@ -171,7 +166,7 @@ class CascadeEquivalenceTest(unittest.TestCase):
             with self.subTest(entity):
                 assert_typed_equal(self, sql_ctx.get_latest(entity),
                                    mem_ctx.get_latest(entity))
-                self.assertEqual(sql_facts.query(entity), mem_facts.query(entity))
+                assert_typed_equal(self, sql_facts.query(entity), mem_facts.query(entity))
         self.assertEqual(sql_ctx.get_latest("ops").values["skus"], {"A", "B"})
 
 

@@ -31,12 +31,13 @@ class ReadmeTest(unittest.TestCase):
             exec(compile(block, "README.md", "exec"), first)
             second: dict = {}
             exec(compile(block, "README.md", "exec"), second)
-            store = second["engine"]._context_store  # the example's own store
-            self.assertEqual(store.get_latest("sensor-12").values["alerts"], 2)
+            contexts = second["contexts"]  # the example's own stores
+            self.assertEqual(contexts.get_latest("sensor-12").values["alerts"], 2)
             self.assertEqual(second["decision"].context_version, 2)
+            self.assertEqual(len(second["facts"].query("sensor-12")), 2)
             for scope in (first, second):
-                scope["engine"]._context_store.close()
-                scope["engine"]._fact_store.close()
+                scope["contexts"].close()
+                scope["facts"].close()
         finally:
             os.chdir(cwd)
             shutil.rmtree(tmp, ignore_errors=True)

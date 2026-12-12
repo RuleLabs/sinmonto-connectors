@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import decimal
 import os
+import re
 import sqlite3
 import threading
 import time
+from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
 from decimal import Decimal
 from typing import Any, Iterator
@@ -18,17 +21,15 @@ from sinmonto import (
     FactStore,
     FrozenContext,
     StaleContextError,
+    codec,
 )
-
-from ._codec import CodecError, decode, encode
-from ._errors import UnsupportedValueError
 
 #: Version of the tables and of the stored encoding. A database written by a
 #: newer version is refused, never reinterpreted.
 SCHEMA_VERSION = 1
 
 _JOURNAL_MODES = ("wal", "delete")
-_INT64_MIN, _INT64_MAX = -(2**63), 2**63 - 1
+_VERSION_MAX = 2**63 - 1  # SQLite INTEGER: signed 64 bits
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS sinmonto_meta (
@@ -67,6 +68,79 @@ CREATE TABLE IF NOT EXISTS sinmonto_fact_counts (
 """
 
 
+# -- identifiers, timestamps, exact arithmetic -----------------------------------
+
+def _key(name: str) -> str | bytes:
+    """The SQL value of an identifier (namespace, entity_id, fact_type).
+
+    SQLite text is UTF-8, which has no form for a lone surrogate (U+D800 to
+    U+DFFF); a Python ``str``, hence a sinmonto identifier, may hold one (JSON
+    ``"\\ud800"``, a file name decoded with ``surrogateescape``). Such an
+    identifier is stored as a BLOB, in the "surrogatepass" UTF-8 form, and
+    every other one as TEXT. SQLite never finds a BLOB equal to a TEXT, so
+    each identifier has exactly one stored form and lookups stay exact.
+    """
+    if name.isascii():
+        return name
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return name.encode("utf-8", "surrogatepass")
+    return name
+
+
+def _name(value: Any) -> str:
+    """Inverse of ``_key`` for a value read from the database."""
+    if type(value) is bytes:
+        return value.decode("utf-8", "surrogatepass")
+    if type(value) is not str:
+        raise ValueError(f"expected text, found {type(value).__name__}")
+    return value
+
+
+# str(Decimal) follows the decimal context of the thread (an exponent written
+# "e" when capitals is 0): timestamps are written through a fixed context.
+_TEXT_CONTEXT = decimal.Context(capitals=1)
+
+
+def _timestamp_text(value: Decimal) -> str:
+    return _TEXT_CONTEXT.to_sci_string(value)
+
+
+def _approx(value: Decimal) -> float:
+    """float(value), used only to pre-filter rows with an index.
+
+    Rounding a finite Decimal to the nearest float is monotonic (infinite
+    beyond the float range), so a filter on the approximation keeps every row
+    that the exact Decimal comparison keeps.
+    """
+    return float(value)
+
+
+def _exact_difference(a: Decimal, b: Decimal) -> Decimal:
+    """a - b for finite Decimals, exact whatever the decimal context of the
+    thread (its precision would otherwise round the result)."""
+    exponent = min(a.as_tuple().exponent, b.as_tuple().exponent)
+    digits = max(a.adjusted(), b.adjusted(), exponent) - exponent + 2
+    context = decimal.Context(prec=digits, Emax=decimal.MAX_EMAX,
+                              Emin=decimal.MIN_EMIN, traps=[decimal.Inexact,
+                                                            decimal.InvalidOperation])
+    return context.subtract(a, b)
+
+
+def _check_bound(value: Any, name: str) -> Decimal | None:
+    """A bound of query(): None, an int or a finite Decimal (as in the core)."""
+    if value is None:
+        return None
+    if type(value) is int:
+        return Decimal(value)
+    if type(value) is not Decimal:
+        raise TypeError(f"{name} must be a Decimal, an int or None; got {type(value).__name__}")
+    if not value.is_finite():
+        raise ValueError(f"{name} must be a finite Decimal; got {_timestamp_text(value)}")
+    return value
+
+
 def _is_busy(exc: sqlite3.OperationalError) -> bool:
     """True if SQLite reported SQLITE_BUSY or SQLITE_LOCKED."""
     code = getattr(exc, "sqlite_errorcode", None)
@@ -74,6 +148,86 @@ def _is_busy(exc: sqlite3.OperationalError) -> bool:
         return code & 0xFF in (5, 6)  # SQLITE_BUSY, SQLITE_LOCKED
     message = str(exc).lower()
     return "locked" in message or "busy" in message
+
+
+# -- reading rows ----------------------------------------------------------------
+
+class _RowError(Exception):
+    """A stored row that sinmonto cannot read back (see ``verify``)."""
+
+
+# sinmonto-sqlite 0.1 wrote decimals with str(), which follows the decimal
+# context of the thread: under capitals = 0 their exponent letter is "e"
+# ("1e+3"), the only way its rows can differ from canonical format 1. A tag
+# is matched only outside strings: inside a JSON string, quotes are escaped.
+_LEGACY_EXPONENT = re.compile(r'(\{"t":"decimal","v":"-?\d+(?:\.\d+)?)e([+-]\d+"\})')
+
+
+def _decoded(text: Any, what: str) -> Any:
+    if type(text) is not str:
+        raise _RowError(f"{what}: expected text, found {type(text).__name__}")
+    try:
+        return codec.decode(text)
+    except codec.CodecError as exc:
+        upper = _LEGACY_EXPONENT.sub(r"\1E\2", text)
+        if upper != text:
+            try:
+                return codec.decode(upper)
+            except codec.CodecError:
+                pass
+        raise _RowError(f"{what}: {exc}") from exc
+
+
+def _context_from_row(entity_id: str, row: tuple) -> FrozenContext:
+    version, timestamp, causality, vals = row
+    try:
+        return FrozenContext(
+            entity_id=entity_id,
+            version=version,
+            values=_decoded(vals, "values"),
+            causality=_decoded(causality, "causality"),
+            timestamp=Decimal(timestamp) if type(timestamp) is str else timestamp,
+        )
+    except _RowError:
+        raise
+    except (TypeError, ValueError, ArithmeticError) as exc:
+        raise _RowError(str(exc)) from exc
+
+
+def _fact_from_row(row: tuple) -> Fact:
+    fact_id, entity_id, fact_type, timestamp, causality, payload = row
+    try:
+        return Fact(
+            fact_id=UUID(fact_id) if type(fact_id) is str else fact_id,
+            entity_id=_name(entity_id),
+            fact_type=_name(fact_type),
+            _payload=_decoded(payload, "payload"),
+            timestamp=Decimal(timestamp) if type(timestamp) is str else timestamp,
+            causality=_decoded(causality, "causality"),
+        )
+    except _RowError:
+        raise
+    except (TypeError, ValueError, ArithmeticError) as exc:
+        raise _RowError(str(exc)) from exc
+
+
+# -- the database ------------------------------------------------------------------
+
+def _create_private(path: str) -> None:
+    """Create a missing database file, readable and writable by its owner only.
+
+    SQLite gives its journal files (``-wal``, ``-shm``, ``-journal``) the
+    permissions of the database file. An existing file is left as it is; an
+    in-memory or temporary database (``":memory:"``, ``""``) has no file.
+    If the file cannot be created here, ``sqlite3`` reports the cause.
+    """
+    if path in ("", ":memory:"):
+        return
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError:
+        return
+    os.close(fd)
 
 
 class _Database:
@@ -87,13 +241,14 @@ class _Database:
     def __init__(self, path: str | os.PathLike[str], busy_timeout: float,
                  journal_mode: str) -> None:
         if isinstance(busy_timeout, bool) or not isinstance(busy_timeout, (int, float)) \
-                or busy_timeout < 0:
-            raise ValueError("busy_timeout must be a number of seconds >= 0")
+                or not busy_timeout >= 0 or busy_timeout == float("inf"):
+            raise ValueError("busy_timeout must be a finite number of seconds >= 0")
         if journal_mode not in _JOURNAL_MODES:
             raise ValueError(f"journal_mode must be one of {_JOURNAL_MODES}")
         self._path = os.fspath(path)
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
+        _create_private(self._path)
         try:
             conn = sqlite3.connect(
                 self._path,
@@ -118,6 +273,10 @@ class _Database:
                     f"cannot open SQLite database {self._path!r}: {exc}"
                 ) from exc
             raise
+
+    @property
+    def path(self) -> str:
+        return self._path
 
     def _set_journal_mode(self, journal_mode: str, busy_timeout: float) -> None:
         """Switch the journal mode, retrying while another connection is busy.
@@ -226,6 +385,17 @@ class _Database:
     def _backend_error(self, operation: str, exc: BaseException) -> BackendError:
         return BackendError(f"{operation} failed on SQLite database {self._path!r}: {exc}")
 
+    def unreadable(self, what: str, exc: _RowError) -> BackendError:
+        """The error for a stored row that cannot be read back.
+
+        Its message names the row, never a stored value; its cause is the
+        error of the codec or of sinmonto that refused the row.
+        """
+        return BackendError(
+            f"{what} in SQLite database {self._path!r} cannot be read: {exc} "
+            "(run `python -m sinmonto_sqlite verify` on the file to list such rows)"
+        )
+
     def close(self) -> None:
         with self._lock:
             if self._conn is not None:
@@ -241,47 +411,37 @@ def _check_namespace(namespace: Any) -> str:
     return namespace
 
 
-def _decoded(db_path: str, what: str, text: str) -> Any:
-    try:
-        return decode(text)
-    except CodecError as exc:
-        raise BackendError(f"corrupted {what} in SQLite database {db_path!r}: {exc}") from exc
-
-
-def _check_str(value: Any, name: str) -> str:
-    if type(value) is not str:
-        raise UnsupportedValueError(
-            f"{name}: {type(value).__name__} is not supported; expected str"
-        )
-    return value
-
-
-def _check_decimal(value: Any, name: str) -> Decimal:
-    if type(value) is not Decimal:
-        raise UnsupportedValueError(
-            f"{name}: {type(value).__name__} is not supported; expected decimal.Decimal"
-        )
-    return value
-
-
-def _approx(value: Decimal) -> float | None:
-    """float(value), used only to pre-filter rows with an index.
-
-    Rounding to float is monotonic, so a filter on the approximation keeps
-    every row that the exact Decimal comparison keeps. NaN has no order: None.
-    """
-    if value.is_nan():
-        return None
-    return float(value)
+def _contexts_argument(contexts: Iterable[FrozenContext]) -> tuple[FrozenContext, ...]:
+    """The argument of save_all(): FrozenContext objects, at most one per
+    entity (the rules of sinmonto's InMemoryContextStore)."""
+    items = tuple(contexts)
+    seen: set[str] = set()
+    for ctx in items:
+        if not isinstance(ctx, FrozenContext):
+            raise TypeError(
+                f"save_all() expects FrozenContext objects; got {type(ctx).__name__}"
+            )
+        if ctx.entity_id in seen:
+            raise ValueError(
+                f"save_all(): two contexts for entity {ctx.entity_id!r} in one call"
+            )
+        seen.add(ctx.entity_id)
+        if ctx.version > _VERSION_MAX:
+            raise BackendError(
+                f"context version of entity {ctx.entity_id!r} is above 2**63 - 1, "
+                "the largest integer SQLite stores"
+            )
+    return items
 
 
 class SQLiteContextStore(ContextStore):
     """Durable ``ContextStore``: the latest ``FrozenContext`` of each entity.
 
-    ``save()`` compares the version and writes in one SQLite write
-    transaction (``BEGIN IMMEDIATE``): between threads and between processes
-    that share the file, two saves of the same version cannot both succeed;
-    the second raises ``StaleContextError``.
+    ``save_all()`` compares the versions and writes every context of an
+    evaluation in one SQLite write transaction (``BEGIN IMMEDIATE``): all
+    are saved, or none. Between threads and between processes that share
+    the file, two saves of the same version cannot both succeed; the second
+    raises ``StaleContextError`` and writes nothing.
 
     Retention: one row per entity (its latest context), kept without cap or
     automatic eviction. Evicting a context would restart the entity at
@@ -305,6 +465,7 @@ class SQLiteContextStore(ContextStore):
         journal_mode: str = "wal",
     ) -> None:
         self._namespace = _check_namespace(namespace)
+        self._ns = _key(self._namespace)
         self._db = _Database(path, busy_timeout, journal_mode)
 
     @property
@@ -312,54 +473,46 @@ class SQLiteContextStore(ContextStore):
         return self._namespace
 
     def get_latest(self, entity_id: str) -> FrozenContext | None:
+        if type(entity_id) is not str:
+            return None  # no context is stored under anything but a str
         with self._db.read("get_latest") as conn:
             row = conn.execute(
                 "SELECT version, timestamp, causality, vals FROM sinmonto_contexts "
                 "WHERE namespace = ? AND entity_id = ?",
-                (self._namespace, entity_id),
+                (self._ns, _key(entity_id)),
             ).fetchone()
         if row is None:
             return None
-        version, timestamp, causality, vals = row
         try:
-            ts = Decimal(timestamp)
-        except ArithmeticError as exc:
-            raise BackendError(
-                f"corrupted context timestamp in SQLite database {self._db._path!r}"
-            ) from exc
-        return FrozenContext(
-            entity_id=entity_id,
-            version=version,
-            values=_decoded(self._db._path, "context values", vals),
-            causality=_decoded(self._db._path, "context causality", causality),
-            timestamp=ts,
-        )
+            return _context_from_row(entity_id, row)
+        except _RowError as exc:
+            raise self._db.unreadable(
+                f"the context of entity {entity_id!r}", exc
+            ) from (exc.__cause__ or exc)
 
-    def save(self, frozen: FrozenContext) -> None:
-        if not isinstance(frozen, FrozenContext):
-            raise TypeError("save() expects a FrozenContext")
-        entity_id = _check_str(frozen.entity_id, "entity_id")
-        version = frozen.version
-        if type(version) is not int or not _INT64_MIN <= version <= _INT64_MAX:
-            raise UnsupportedValueError(
-                "version: expected an int that fits in 64 bits"
-            )
-        timestamp = str(_check_decimal(frozen.timestamp, "timestamp"))
-        vals = encode(frozen.values, "values")
-        causality = encode(frozen.causality, "causality")
-        with self._db.write("save") as conn:
-            row = conn.execute(
-                "SELECT version FROM sinmonto_contexts "
-                "WHERE namespace = ? AND entity_id = ?",
-                (self._namespace, entity_id),
-            ).fetchone()
-            if row is not None and version <= row[0]:
-                raise StaleContextError(entity_id, row[0], version)
-            conn.execute(
+    def save_all(self, contexts: Sequence[FrozenContext]) -> None:
+        items = _contexts_argument(contexts)
+        if not items:
+            return
+        rows = [
+            (self._ns, _key(ctx.entity_id), ctx.version, _timestamp_text(ctx.timestamp),
+             codec.encode(ctx.causality), codec.encode(ctx.values))
+            for ctx in items
+        ]
+        with self._db.write("save_all") as conn:
+            for ctx, row in zip(items, rows):
+                stored = conn.execute(
+                    "SELECT version FROM sinmonto_contexts "
+                    "WHERE namespace = ? AND entity_id = ?",
+                    (self._ns, row[1]),
+                ).fetchone()
+                if stored is not None and ctx.version <= stored[0]:
+                    raise StaleContextError(ctx.entity_id, stored[0], ctx.version)
+            conn.executemany(
                 "INSERT OR REPLACE INTO sinmonto_contexts "
                 "(namespace, entity_id, version, timestamp, causality, vals) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
-                (self._namespace, entity_id, version, timestamp, causality, vals),
+                rows,
             )
 
     def close(self) -> None:
@@ -388,8 +541,9 @@ class SQLiteFactStore(FactStore):
       oldest facts are deleted in the same transaction;
     - ``max_age`` (default ``None``, no age limit): a ``Decimal`` in the unit of
       ``Fact.timestamp``. A fact whose timestamp is earlier than
-      ``clock.now() - max_age`` is never returned and is deleted at the next
-      ``append()``. Requires ``clock`` (time is injected, never read here).
+      ``clock.now() - max_age`` (computed exactly) is never returned and is
+      deleted at the next ``append()``. Requires ``clock`` (time is injected,
+      never read here).
 
     :param clock: any object whose ``now()`` returns a finite ``Decimal``, such
         as a sinmonto ``Clock``; required with ``max_age``.
@@ -407,6 +561,7 @@ class SQLiteFactStore(FactStore):
         journal_mode: str = "wal",
     ) -> None:
         self._namespace = _check_namespace(namespace)
+        self._ns = _key(self._namespace)
         if max_facts is not None and (type(max_facts) is not int or max_facts < 1):
             raise ValueError("max_facts must be an int >= 1, or None for no limit")
         if max_age is not None:
@@ -420,11 +575,13 @@ class SQLiteFactStore(FactStore):
         self._max_age: Decimal | None = max_age
         self._clock = clock
         self._db = _Database(path, busy_timeout, journal_mode)
+        # The count that drives max_facts is recomputed at each opening, so
+        # that rows deleted by hand do not leave it wrong.
         with self._db.write("open") as conn:
             conn.execute(
-                "INSERT OR IGNORE INTO sinmonto_fact_counts (namespace, n) "
+                "INSERT OR REPLACE INTO sinmonto_fact_counts (namespace, n) "
                 "SELECT ?, COUNT(*) FROM sinmonto_facts WHERE namespace = ?",
-                (self._namespace, self._namespace),
+                (self._ns, self._ns),
             )
 
     @property
@@ -449,33 +606,33 @@ class SQLiteFactStore(FactStore):
             raise ValueError(
                 f"clock.now() must return a finite Decimal; got {type(now).__name__}"
             )
-        return now - self._max_age
+        return _exact_difference(now, self._max_age)
 
     def append(self, fact: Fact) -> None:
         if not isinstance(fact, Fact):
-            raise TypeError("append() expects a Fact")
-        if type(fact.fact_id) is not UUID:
-            raise UnsupportedValueError("fact_id: expected uuid.UUID")
+            raise TypeError(f"append() expects a Fact; got {type(fact).__name__}")
         fact_id = str(fact.fact_id)
-        entity_id = _check_str(fact.entity_id, "entity_id")
-        fact_type = _check_str(fact.fact_type, "fact_type")
-        ts = _check_decimal(fact.timestamp, "timestamp")
-        payload = encode(fact.payload, "payload")
-        causality = encode(fact.causality, "causality")
+        entity_id = _key(fact.entity_id)
+        fact_type = _key(fact.fact_type)
+        ts = fact.timestamp
+        payload = codec.encode(fact.payload)
+        causality = codec.encode(fact.causality)
         cutoff = self._cutoff()
-        ns = self._namespace
+        ns = self._ns
         with self._db.write("append") as conn:
             cur = conn.execute(
                 "UPDATE sinmonto_facts SET entity_id = ?, fact_type = ?, timestamp = ?, "
                 "ts_approx = ?, causality = ?, payload = ? "
                 "WHERE namespace = ? AND fact_id = ?",
-                (entity_id, fact_type, str(ts), _approx(ts), causality, payload, ns, fact_id),
+                (entity_id, fact_type, _timestamp_text(ts), _approx(ts), causality,
+                 payload, ns, fact_id),
             )
             if cur.rowcount == 0:
                 conn.execute(
                     "INSERT INTO sinmonto_facts (namespace, fact_id, entity_id, fact_type, "
                     "timestamp, ts_approx, causality, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (ns, fact_id, entity_id, fact_type, str(ts), _approx(ts), causality, payload),
+                    (ns, fact_id, entity_id, fact_type, _timestamp_text(ts), _approx(ts),
+                     causality, payload),
                 )
                 conn.execute(
                     "UPDATE sinmonto_fact_counts SET n = n + 1 WHERE namespace = ?", (ns,)
@@ -500,7 +657,7 @@ class SQLiteFactStore(FactStore):
                     )
 
     def _delete_older_than(self, conn: sqlite3.Connection, cutoff: Decimal) -> None:
-        ns = self._namespace
+        ns = self._ns
         rows = conn.execute(
             "SELECT seq, timestamp FROM sinmonto_facts "
             "WHERE namespace = ? AND ts_approx <= ?",
@@ -522,13 +679,14 @@ class SQLiteFactStore(FactStore):
             row = conn.execute(
                 "SELECT fact_id, entity_id, fact_type, timestamp, causality, payload "
                 "FROM sinmonto_facts WHERE namespace = ? AND fact_id = ?",
-                (self._namespace, str(fact_id)),
+                (self._ns, str(fact_id)),
             ).fetchone()
         if row is None:
             return None
-        if cutoff is not None and _older(row[3], cutoff):
+        fact = self._fact(row)
+        if cutoff is not None and fact.timestamp < cutoff:
             return None
-        return self._fact(row)
+        return fact
 
     def query(
         self,
@@ -536,56 +694,46 @@ class SQLiteFactStore(FactStore):
         since: Decimal | None = None,
         until: Decimal | None = None,
     ) -> tuple[Fact, ...]:
-        since = _bound(since, "since")
-        until = _bound(until, "until")
+        since = _check_bound(since, "since")
+        until = _check_bound(until, "until")
+        if type(entity_id) is not str:
+            return ()  # no fact is stored under anything but a str
         cutoff = self._cutoff()
         sql = (
             "SELECT fact_id, entity_id, fact_type, timestamp, causality, payload "
             "FROM sinmonto_facts WHERE namespace = ? AND entity_id = ?"
         )
-        params: list[Any] = [self._namespace, entity_id]
-        if since is not None and not since.is_nan():
-            sql += " AND ts_approx >= ?"
+        params: list[Any] = [self._ns, _key(entity_id)]
+        # A row without approximation (a NaN timestamp written by 0.1) is
+        # read whatever the bounds: reading it reports the problem, instead
+        # of an answer that silently leaves it out.
+        if since is not None:
+            sql += " AND (ts_approx >= ? OR ts_approx IS NULL)"
             params.append(_approx(since))
-        if until is not None and not until.is_nan():
-            sql += " AND ts_approx <= ?"
+        if until is not None:
+            sql += " AND (ts_approx <= ? OR ts_approx IS NULL)"
             params.append(_approx(until))
         sql += " ORDER BY seq"
         with self._db.read("query") as conn:
             rows = conn.execute(sql, params).fetchall()
         result = []
         for row in rows:
-            ts = _ts(row[3], self._db._path)
-            if ts.is_nan():
-                # No order: kept only without bounds (the SQL filter already
-                # dropped it when a bound is given), and it never expires.
-                if since is None and until is None:
-                    result.append(self._fact(row))
-                continue
+            fact = self._fact(row)
+            ts = fact.timestamp
             if since is not None and ts < since:
                 continue
             if until is not None and ts > until:
                 continue
             if cutoff is not None and ts < cutoff:
                 continue
-            result.append(self._fact(row))
+            result.append(fact)
         return tuple(result)
 
     def _fact(self, row: tuple) -> Fact:
-        fact_id, entity_id, fact_type, timestamp, causality, payload = row
-        path = self._db._path
         try:
-            fid = UUID(fact_id)
-        except ValueError as exc:
-            raise BackendError(f"corrupted fact_id in SQLite database {path!r}") from exc
-        return Fact(
-            fact_id=fid,
-            entity_id=entity_id,
-            fact_type=fact_type,
-            _payload=_decoded(path, "fact payload", payload),
-            timestamp=_ts(timestamp, path),
-            causality=_decoded(path, "fact causality", causality),
-        )
+            return _fact_from_row(row)
+        except _RowError as exc:
+            raise self._db.unreadable(f"the fact {row[0]!r}", exc) from (exc.__cause__ or exc)
 
     def close(self) -> None:
         """Close the connection. Later calls raise ``BackendError``."""
@@ -598,23 +746,12 @@ class SQLiteFactStore(FactStore):
         self.close()
 
 
-def _ts(text: str, path: str) -> Decimal:
+def _older(text: Any, cutoff: Decimal) -> bool:
+    """True if a stored timestamp is before the cutoff. A timestamp that
+    cannot be read is never "older": the row stays, and reading it reports
+    the problem."""
     try:
-        return Decimal(text)
-    except ArithmeticError as exc:
-        raise BackendError(f"corrupted fact timestamp in SQLite database {path!r}") from exc
-
-
-def _older(text: str, cutoff: Decimal) -> bool:
-    ts = Decimal(text)
-    return not ts.is_nan() and ts < cutoff
-
-
-def _bound(value: Any, name: str) -> Decimal | None:
-    if value is None:
-        return None
-    if type(value) is int:
-        return Decimal(value)
-    if type(value) is not Decimal:
-        raise TypeError(f"{name} must be a Decimal, an int or None")
-    return value
+        ts = Decimal(text)
+    except (TypeError, ValueError, ArithmeticError):
+        return False
+    return ts.is_finite() and ts < cutoff
