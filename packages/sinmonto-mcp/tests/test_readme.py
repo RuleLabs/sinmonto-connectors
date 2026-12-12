@@ -16,10 +16,25 @@ from sinmonto_mcp import ALLOW, DENY, REQUIRE_APPROVAL
 from sinmonto_mcp._audit import AuditLog
 from sinmonto_mcp._config import load_config
 from sinmonto_mcp._guard import Guard, ToolCall
+from sinmonto_mcp._schema import tool_spec
 
 PACKAGE = Path(__file__).resolve().parents[1]
 README = PACKAGE / "README.md"
 README_FR = PACKAGE / "README.fr.md"
+
+_PATH = {"type": "string"}
+#: tools of a filesystem server, with the shape of their input schemas
+FILESYSTEM = {
+    "read_text_file": {"type": "object", "properties": {"path": _PATH}, "required": ["path"]},
+    "list_directory": {"type": "object", "properties": {"path": _PATH}, "required": ["path"]},
+    "write_file": {"type": "object", "properties": {"path": _PATH, "content": _PATH},
+                   "required": ["path", "content"]},
+    "edit_file": {"type": "object", "properties": {"path": _PATH, "edits": {"type": "array"}},
+                  "required": ["path", "edits"]},
+    "move_file": {"type": "object", "properties": {"source": _PATH, "destination": _PATH},
+                  "required": ["source", "destination"]},
+    "delete_everything": {"type": "object"},
+}
 
 
 def blocks(path: Path, language: str) -> list[str]:
@@ -50,20 +65,25 @@ class ReadmeTest(unittest.TestCase):
         config = load_config(self.ws.config)
         self.assertEqual(config.policy_path, self.ws.dir.resolve() / "policy.py")
         self.assertEqual(config.upstreams[0].command, "npx")
-        guard = Guard(config)
+        specs = [tool_spec(name, "filesystem", name, schema)
+                 for name, schema in FILESYSTEM.items()]
+        guard = Guard(config, specs)
+
+        def decide(tool: str, **arguments: object):  # noqa: ANN202
+            return guard.begin(ToolCall(tool, "filesystem", tool, arguments))
 
         def verdict(tool: str, **arguments: object) -> str:
-            evaluation = guard.evaluate(ToolCall(tool, "filesystem", tool, arguments))
-            return guard.finish(evaluation).record["policy_verdict"]
+            return decide(tool, **arguments).record["policy_verdict"]
 
-        self.assertEqual(verdict("read_file", path="/x"), ALLOW)
-        self.assertEqual(verdict("write_file", path="/home/me/project/a.txt"), ALLOW)
-        self.assertEqual(verdict("write_file", path="/etc/passwd"), DENY)
-        self.assertEqual(verdict("run_command", command="ls"), REQUIRE_APPROVAL)
+        w = "/home/me/project"
+        self.assertEqual(verdict("read_text_file", path="/x"), ALLOW)
+        self.assertEqual(verdict("write_file", path=f"{w}/a.txt", content=""), ALLOW)
+        self.assertEqual(verdict("write_file", path=f"{w}/../../etc/passwd", content=""), DENY)
+        self.assertEqual(verdict("edit_file", path="/etc/passwd", edits=[]), DENY)
+        self.assertEqual(verdict("move_file", source=f"{w}/a", destination=f"{w}/b"),
+                         REQUIRE_APPROVAL)
         self.assertEqual(verdict("delete_everything"), DENY)  # default verdict
-        evaluation = guard.evaluate(ToolCall("write_file", "filesystem", "write_file",
-                                             {"path": "/etc/passwd"}))
-        message = guard.finish(evaluation).message
+        message = decide("write_file", path="/etc/passwd", content="x").message
         self.assertEqual(message, blocks(README, "text")[1].strip())
 
     def test_example_configuration_is_valid(self) -> None:
@@ -71,6 +91,7 @@ class ReadmeTest(unittest.TestCase):
         self.assertTrue(config.policy_path.is_file())
         self.assertEqual(config.default_verdict, DENY)
         self.assertTrue(config.redact_arguments)
+        self.assertTrue(config.audit_fsync)
 
     @unittest.skipIf(sys.platform == "win32", "POSIX permissions")
     def test_audit_file_is_created_with_mode_0600(self) -> None:

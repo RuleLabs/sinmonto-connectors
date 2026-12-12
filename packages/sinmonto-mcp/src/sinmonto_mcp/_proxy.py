@@ -22,8 +22,9 @@ from mcp.server.stdio import stdio_server
 from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 
 from ._config import UpstreamConfig
-from ._guard import Approval, Evaluation, Guard, StartupError, ToolCall
-from ._verdicts import ALLOW, REQUIRE_APPROVAL, describe
+from ._guard import Approval, Evaluation, Guard, Outcome, Pending, StartupError, ToolCall
+from ._schema import ToolSpec, tool_spec
+from ._verdicts import ALLOW, describe
 
 APPROVAL_KEY = "sinmonto_approval"
 APPROVAL_SCHEMA: dict[str, Any] = {
@@ -44,21 +45,28 @@ _MAX_SHOWN_ARGUMENTS = 4000
 class UpstreamTool:
     upstream: str
     name: str            # name on the upstream server
-    tool: types.Tool     # as exposed to the client (prefixed name)
+    tool: types.Tool     # as exposed to the client (prefixed name, enforced schema)
     client: Client
+    spec: ToolSpec
 
 
 @dataclass
 class _Pending:
-    evaluation: Evaluation
+    pending: Pending
     digest: str
     expires: float
 
 
 def _digest(call: ToolCall) -> str:
-    text = json.dumps([call.tool, call.arguments], sort_keys=True, default=repr,
-                      ensure_ascii=True)
-    return hashlib.sha256(text.encode()).hexdigest()
+    """Fingerprint of a call (tool and arguments). A call that cannot be
+    encoded (too deep, an integer too long for text) gets a fresh random
+    value, which matches no pending approval."""
+    try:
+        text = json.dumps([call.tool, call.arguments], sort_keys=True, default=repr,
+                          ensure_ascii=True)
+    except (ValueError, TypeError, RecursionError):
+        return "unencodable:" + secrets.token_hex(16)
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
 
 
 async def connect_upstreams(configs: tuple[UpstreamConfig, ...], stack: AsyncExitStack,
@@ -96,9 +104,17 @@ async def connect_upstreams(configs: tuple[UpstreamConfig, ...], stack: AsyncExi
                     f"tool name {exposed!r} is exposed by both {registry[exposed].upstream!r} "
                     f"and {cfg.name!r}: set a distinct `prefix` on one of these upstreams"
                 )
+            try:
+                spec = tool_spec(exposed, cfg.name, tool.name, tool.input_schema)
+            except Exception as exc:
+                raise StartupError(
+                    f"upstream server {cfg.name!r}: tool {tool.name!r} cannot be exposed: "
+                    f"{type(exc).__name__}: {exc}") from exc
             registry[exposed] = UpstreamTool(
                 upstream=cfg.name, name=tool.name,
-                tool=tool.model_copy(update={"name": exposed}), client=client,
+                tool=tool.model_copy(update={"name": exposed,
+                                             "input_schema": dict(spec.input_schema)}),
+                client=client, spec=spec,
             )
     return registry
 
@@ -158,9 +174,22 @@ class GuardServer:
         )
 
     async def run_stdio(self) -> None:
-        async with stdio_server() as (read_stream, write_stream):
-            await self.server.run(read_stream, write_stream,
-                                  self.server.create_initialization_options())
+        try:
+            async with stdio_server() as (read_stream, write_stream):
+                await self.server.run(read_stream, write_stream,
+                                      self.server.create_initialization_options())
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self.abandon_pending("the guard stopped before an answer")
+
+    async def abandon_pending(self, detail: str) -> None:
+        """Conclude every approval still waiting (``input_required``) as not
+        approved: each call gets its final decision line."""
+        waiting = list(self._pending.values())
+        self._pending.clear()
+        for entry in waiting:
+            await self._conclude_quietly(entry.pending, Approval(
+                "input_required", True, "abandoned", False, detail))
 
     async def _list_tools(self, ctx: Any, params: Any) -> types.ListToolsResult:
         return types.ListToolsResult(tools=[entry.tool for entry in self.registry.values()])
@@ -185,42 +214,38 @@ class GuardServer:
         return "\n".join(lines)
 
     async def _call_tool(self, ctx: Any, params: types.CallToolRequestParams) -> Any:
-        self._expire_pending()
+        await self._expire_pending()
         arguments = dict(params.arguments or {})
         entry = self.registry.get(params.name)
         client = _client_name(ctx)
         if entry is None:
             call = ToolCall(params.name, "", params.name, arguments, client)
             outcome = await anyio.to_thread.run_sync(
-                self.guard.deny_without_evaluation, call, "guard",
+                self.guard.refuse, call, "guard",
                 "this tool is not exposed by any configured upstream server")
             return _error_result(outcome.message)
         call = ToolCall(params.name, entry.upstream, entry.name, arguments, client)
         modern = ctx.protocol_version in MODERN_PROTOCOL_VERSIONS
         if modern and params.request_state is not None:
             return await self._resume(params, call, entry)
+        result = await anyio.to_thread.run_sync(self.guard.begin, call,
+                                                _supports_form_elicitation(ctx))
+        if isinstance(result, Outcome):
+            return await self._after(result, entry, call)
+        if modern:
+            return await self._ask_input_required(result)
+        approval = await self._elicit(ctx, result.evaluation)
+        outcome = await anyio.to_thread.run_sync(self.guard.conclude, result, approval)
+        return await self._after(outcome, entry, call)
 
-        evaluation = await anyio.to_thread.run_sync(self.guard.evaluate, call)
-        approval: Approval | None = None
-        if evaluation.resolution.verdict == REQUIRE_APPROVAL:
-            if not _supports_form_elicitation(ctx):
-                approval = Approval(None, False, "unsupported", False,
-                                    "this client does not support MCP elicitation")
-            elif modern:
-                return await self._ask_input_required(evaluation)
-            else:
-                approval = await self._elicit(ctx, evaluation)
-        return await self._conclude(evaluation, approval, entry)
-
-    async def _conclude(self, evaluation: Evaluation, approval: Approval | None,
-                        entry: UpstreamTool) -> Any:
-        outcome = await anyio.to_thread.run_sync(self.guard.finish, evaluation, approval)
+    async def _after(self, outcome: Outcome, entry: UpstreamTool, call: ToolCall) -> Any:
         if outcome.verdict != ALLOW:
             return _error_result(outcome.message)
-        return await self._forward(entry, evaluation.call)
+        return await self._forward(entry, call)
 
     async def _elicit(self, ctx: Any, evaluation: Evaluation) -> Approval:
-        """Handshake-era clients: a server-to-client ``elicitation/create``."""
+        """Handshake-era clients: a server-to-client ``elicitation/create``.
+        The session lock is not held while the human answers."""
         mechanism = "elicitation/create"
         try:
             with anyio.fail_after(self.timeout):
@@ -235,24 +260,25 @@ class GuardServer:
                             f"the elicitation failed ({type(exc).__name__})")
         return approval_from(result, mechanism)
 
-    async def _ask_input_required(self, evaluation: Evaluation) -> types.InputRequiredResult:
+    async def _ask_input_required(self, pending: Pending) -> Any:
         """2026-07-28 clients: return ``input_required``; the client retries
         the call with the answer. The request state is a random token: the
         pending decision stays here, bound to the tool and its arguments, used
         once, and expires after the approval timeout."""
+        evaluation = pending.evaluation
         token = secrets.token_urlsafe(32)
-        self._pending[token] = _Pending(evaluation, _digest(evaluation.call),
+        self._pending[token] = _Pending(pending, _digest(evaluation.call),
                                         time.monotonic() + self.timeout)
         try:
             await anyio.to_thread.run_sync(self.guard.record_approval_requested,
                                            evaluation, "input_required")
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             del self._pending[token]
             sys.stderr.write(f"sinmonto-mcp: cannot write the audit log: {exc}\n")
             approval = Approval("input_required", False, "error", False,
                                 "the audit log cannot be written")
-            outcome = await anyio.to_thread.run_sync(self.guard.finish, evaluation, approval)
-            return _error_result(outcome.message)  # type: ignore[return-value]
+            outcome = await anyio.to_thread.run_sync(self.guard.conclude, pending, approval)
+            return _error_result(outcome.message)
         return types.InputRequiredResult(
             input_requests={APPROVAL_KEY: types.ElicitRequest(
                 params=types.ElicitRequestFormParams(
@@ -264,36 +290,41 @@ class GuardServer:
 
     async def _resume(self, params: types.CallToolRequestParams, call: ToolCall,
                       entry: UpstreamTool) -> Any:
-        pending = self._pending.pop(params.request_state, None)
-        if pending is None:
+        waiting = self._pending.pop(params.request_state, None)
+        if waiting is None:
             outcome = await anyio.to_thread.run_sync(
-                self.guard.deny_without_evaluation, call, "approval",
+                self.guard.refuse, call, "approval",
                 "the approval request is unknown, already used or expired")
             return _error_result(outcome.message)
-        if pending.digest != _digest(call):
-            approval = Approval("input_required", True, "mismatch", False,
-                                "the retried call does not match the call that "
-                                "required approval")
-            await anyio.to_thread.run_sync(self.guard.finish, pending.evaluation, approval)
-            outcome = await anyio.to_thread.run_sync(
-                self.guard.deny_without_evaluation, call, "approval",
-                "the retried call does not match the call that required approval")
+        if waiting.digest != _digest(call):
+            detail = "the retried call does not match the call that required approval"
+            await anyio.to_thread.run_sync(
+                self.guard.conclude, waiting.pending,
+                Approval("input_required", True, "mismatch", False, detail))
+            outcome = await anyio.to_thread.run_sync(self.guard.refuse, call, "approval",
+                                                     detail)
             return _error_result(outcome.message)
         answer = (params.input_responses or {}).get(APPROVAL_KEY)
         approval = approval_from(answer, "input_required") if answer is not None else \
             Approval("input_required", True, "missing", False, "the client sent no answer")
-        return await self._conclude(pending.evaluation, approval, entry)
+        outcome = await anyio.to_thread.run_sync(self.guard.conclude, waiting.pending,
+                                                 approval)
+        return await self._after(outcome, entry, call)
 
-    def _expire_pending(self) -> None:
+    async def _expire_pending(self) -> None:
         now = time.monotonic()
-        for token in [t for t, p in self._pending.items() if p.expires < now]:
-            pending = self._pending.pop(token)
-            approval = Approval("input_required", True, "timeout", False,
-                                f"no answer within {self.timeout:g} seconds")
-            try:
-                self.guard.finish(pending.evaluation, approval)
-            except Exception as exc:  # the guard keeps serving
-                sys.stderr.write(f"sinmonto-mcp: {type(exc).__name__}: {exc}\n")
+        expired = [self._pending.pop(t) for t, p in list(self._pending.items())
+                   if p.expires < now]
+        for waiting in expired:
+            await self._conclude_quietly(waiting.pending, Approval(
+                "input_required", True, "timeout", False,
+                f"no answer within {self.timeout:g} seconds"))
+
+    async def _conclude_quietly(self, pending: Pending, approval: Approval) -> None:
+        try:
+            await anyio.to_thread.run_sync(self.guard.conclude, pending, approval)
+        except Exception as exc:  # the guard keeps serving
+            sys.stderr.write(f"sinmonto-mcp: {type(exc).__name__}: {exc}\n")
 
     async def _forward(self, entry: UpstreamTool, call: ToolCall) -> Any:
         try:

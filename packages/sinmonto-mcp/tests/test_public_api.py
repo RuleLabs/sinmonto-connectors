@@ -24,8 +24,10 @@ class PublicApiTest(unittest.TestCase):
     def test_public_names(self) -> None:
         self.assertEqual(sorted(sinmonto_mcp.__all__), sorted([
             "__version__", "ALLOW", "DENY", "REQUIRE_APPROVAL", "TOOL_CALL", "VERDICT",
-            "allow", "deny", "require_approval",
+            "allow", "deny", "require_approval", "allow_rule", "deny_rule",
+            "approval_rule", "calls", "exposed_tools",
         ]))
+        self.assertEqual(sinmonto_mcp.__version__, "0.2.0")
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sinmonto-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "A policy guard for the tool calls of AI agents over MCP: sinmonto rules decide, the guard executes."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -25,12 +25,12 @@ classifiers = [
 ]
 # The MCP range is the one tested in CI (lowest and latest versions).
 dependencies = [
-    "sinmonto>=0.1.0,<0.2",
+    "sinmonto>=0.2,<0.3",
     "mcp>=2.1.0,<3",
 ]
 
 [project.optional-dependencies]
-sqlite = ["sinmonto-sqlite>=0.1.0,<0.2"]
+sqlite = ["sinmonto-sqlite>=0.2,<0.3"]
 
 [project.scripts]
 sinmonto-mcp = "sinmonto_mcp._cli:main"

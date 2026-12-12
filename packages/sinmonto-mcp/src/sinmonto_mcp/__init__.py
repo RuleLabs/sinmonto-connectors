@@ -8,9 +8,14 @@ decides, the guard executes.
 
 Names for policy files:
 
+- ``allow_rule``, ``deny_rule``, ``approval_rule``: rule decorators that
+  declare their verdict;
 - ``allow``, ``deny``, ``require_approval``: build verdict effects;
+- ``calls``: the fact types of the calls to some tools, for ``on=``;
+- ``exposed_tools``: the names of the tools the guard exposes;
 - ``ALLOW``, ``DENY``, ``REQUIRE_APPROVAL``: the effect types;
-- ``TOOL_CALL``, ``VERDICT``: the fact types the guard submits.
+- ``TOOL_CALL`` (signal type of every tool call) and ``VERDICT`` (fact and
+  signal type of the verdict event).
 """
 
 from ._verdicts import (
@@ -20,11 +25,16 @@ from ._verdicts import (
     TOOL_CALL,
     VERDICT,
     allow,
+    allow_rule,
+    approval_rule,
+    calls,
     deny,
+    deny_rule,
+    exposed_tools,
     require_approval,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__",
@@ -34,6 +44,11 @@ __all__ = [
     "TOOL_CALL",
     "VERDICT",
     "allow",
+    "allow_rule",
+    "approval_rule",
+    "calls",
     "deny",
+    "deny_rule",
+    "exposed_tools",
     "require_approval",
 ]

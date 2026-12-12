@@ -16,10 +16,15 @@ backend = "memory"                  # "memory" (default) or "sqlite" (pip instal
 # path = "sinmonto-mcp-state.db"    # required with backend = "sqlite"
 
 [audit]
-path = "sinmonto-mcp-audit.jsonl"   # required: one JSON line per decision
+path = "sinmonto-mcp-audit.jsonl"   # required: one JSON line per decision, hash-chained
 redact_arguments = true             # default: argument values are not written
 max_records = 10000                 # default: records per file, one archive (audit.jsonl.1)
 max_age_days = 30                   # default: older records are removed
+fsync = "always"                    # default: each line is on disk before the call goes on
+
+[limits]                            # arguments of one call, checked before any rule
+max_argument_bytes = 1048576        # default: size of the arguments in compact JSON
+max_argument_nodes = 10000          # default: number of JSON values in the arguments
 
 [approval]
 timeout_seconds = 120
@@ -28,5 +33,6 @@ timeout_seconds = 120
 name = "filesystem"
 command = "npx"
 args = ["-y", "@modelcontextprotocol/server-filesystem", "/home/me/project"]
+cwd = "/home/me/project"            # relative paths: resolved here by the server and the policy
 # env = { SOME_VARIABLE = "value" }  # added to a minimal environment (PATH, HOME...)
 # prefix = "fs_"                     # exposed tool names become fs_<name>
