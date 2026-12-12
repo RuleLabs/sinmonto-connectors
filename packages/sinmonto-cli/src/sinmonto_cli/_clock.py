@@ -8,13 +8,18 @@ from decimal import Decimal
 
 
 class CliClock:
-    """Unix seconds as a ``Decimal``.
+    """Unix seconds as an exact ``Decimal``.
 
     - ``fixed`` given (``--now``): always that instant, for reproducible output.
-    - Otherwise: the wall clock, never going backwards, and never behind a
-      floor raised to the last saved context of the entity about to be
-      evaluated (so a restart with a saved state does not cause a
-      ``ClockError`` when the system clock was corrected).
+    - Otherwise: the wall clock, in nanoseconds, never going backwards, and
+      never behind a floor raised to the saved context of every entity the
+      engine loads (see ``_store.RecordingContextStore``), so that a state
+      saved by a clock that was ahead (another machine, a corrected system
+      clock) does not cause a ``ClockError``.
+
+    The instant is built from the integer number of nanoseconds by the
+    ``Decimal`` constructor, which is exact: no arithmetic, so nothing depends
+    on the decimal context of the thread (which policy code can change).
     """
 
     def __init__(self, fixed: Decimal | None = None) -> None:
@@ -24,7 +29,7 @@ class CliClock:
     def now(self) -> Decimal:
         if self.fixed is not None:
             return self.fixed
-        current = Decimal(time.time_ns()) / Decimal(1_000_000_000)
+        current = Decimal(f"{time.time_ns()}E-9")
         if current > self._last:
             self._last = current
         return self._last

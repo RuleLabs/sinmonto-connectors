@@ -3,6 +3,17 @@
 A policy is a Python file that defines ``register(engine, settings)``. The
 loader below follows the same steps as sinmonto-mcp's (that package cannot be
 a dependency: it brings the MCP SDK); a test checks that both behave alike.
+
+The command builds the engine itself, so a policy file may also declare, at
+module level, what only the engine's constructor accepts:
+
+- ``FACT_SCHEMAS``: a list of ``FactSchema`` (fact schemas, checked by
+  ``compile()`` and at each evaluation);
+- ``ENGINE_CONFIG``: an ``EngineConfig`` (rule error policy, maximum depth of
+  derived signals).
+
+sinmonto-mcp refuses both names: its guard builds the schemas from the
+servers' tools and fixes the configuration.
 """
 
 from __future__ import annotations
@@ -13,33 +24,22 @@ import hashlib
 import importlib.util
 import sys
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from types import ModuleType
+from typing import Any, Mapping
 
-from sinmonto import ContextStore, DecisionEngine, Rule
+from sinmonto import ContextStore, DecisionEngine
+
+#: Module-level names a policy file may define, besides register().
+DECLARATIONS = ("FACT_SCHEMAS", "ENGINE_CONFIG")
 
 
 class PolicyError(Exception):
     """The policy cannot be loaded, registered or compiled."""
 
 
-class RecordingEngine(DecisionEngine):
-    """A ``DecisionEngine`` that keeps the list of registered rules.
-
-    ``@rule(engine=...)`` registers through ``engine.add_rule``, so rules
-    added by the decorator are recorded too.
-    """
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self.registered_rules: list[Rule] = []
-
-    def add_rule(self, rule: Rule) -> None:
-        super().add_rule(rule)  # raises first on a duplicate or a bad rule
-        self.registered_rules.append(rule)
-
-
-def load_policy(path: Path) -> Callable[..., Any]:
-    """Import a policy file and return its ``register(engine, settings)``."""
+def load_policy(path: Path) -> ModuleType:
+    """Import a policy file; return the module, which defines
+    ``register(engine, settings)``."""
     if not path.is_file():
         raise PolicyError(f"policy file not found: {path}")
     name = "sinmonto_cli_policy_" + hashlib.sha256(str(path).encode()).hexdigest()[:16]
@@ -59,17 +59,26 @@ def load_policy(path: Path) -> Callable[..., Any]:
     register = getattr(module, "register", None)
     if not callable(register):
         raise PolicyError(f"policy file {path} must define register(engine, settings)")
-    return register
+    return module
 
 
 def build_engine(path: Path, settings: Mapping[str, Any], *, clock: Any,
-                 context_store: ContextStore) -> RecordingEngine:
-    """Load the policy, register its rules and compile the engine."""
-    register = load_policy(path)
-    engine = RecordingEngine(clock=clock, context_store=context_store)
+                 context_store: ContextStore) -> DecisionEngine:
+    """Load the policy, build the engine with its declarations, register its
+    rules and compile the engine."""
+    module = load_policy(path)
+    try:
+        engine = DecisionEngine(clock=clock, context_store=context_store,
+                                config=getattr(module, "ENGINE_CONFIG", None),
+                                schemas=getattr(module, "FACT_SCHEMAS", None))
+    except Exception as exc:
+        raise PolicyError(
+            f"policy {path}: invalid FACT_SCHEMAS or ENGINE_CONFIG: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
     try:
         with contextlib.redirect_stdout(sys.stderr):
-            register(engine, copy.deepcopy(dict(settings)))
+            module.register(engine, copy.deepcopy(dict(settings)))
             engine.compile()
     except Exception as exc:
         raise PolicyError(
