@@ -10,7 +10,7 @@ partagent leur numéro de version, et chaque version dépend de la version
 mineure correspondante de [sinmonto](https://github.com/RuleLabs/sinmonto).
 Le README de chaque paquet a une section « Passer de la 0.1 à la 0.2 ».
 
-## [0.2.0] - non publiée
+## [0.2.0] - 2026-12-16
 
 Les trois paquets passent à sinmonto 0.2 (`sinmonto>=0.2,<0.3`) : une
 condition peut être inconnue, les valeurs sont exactes et typées (format 1),

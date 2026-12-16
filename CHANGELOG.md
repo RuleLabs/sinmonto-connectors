@@ -10,7 +10,7 @@ their version number, and each version depends on the matching minor
 version of [sinmonto](https://github.com/RuleLabs/sinmonto). Each package
 README has an "Upgrading from 0.1" section.
 
-## [0.2.0] - unreleased
+## [0.2.0] - 2026-12-16
 
 All three packages move to sinmonto 0.2 (`sinmonto>=0.2,<0.3`): conditions
 can be unknown, values are exact and typed (format 1), facts can follow a
