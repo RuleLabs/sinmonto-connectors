@@ -11,8 +11,13 @@ on:
 permissions:
   contents: read
 
-# sinmonto (sinmonto>=0.1.0,<0.2) is installed from PyPI as a dependency of
-# the wheels and sdists.
+# The connectors 0.2 depend on sinmonto>=0.2,<0.3. Until sinmonto 0.2 is on
+# PyPI, it is installed first from the core repository at a pinned commit
+# (SINMONTO_CORE), so every run tests against the same core. Once 0.2 is
+# released, remove the two "Install sinmonto" lines: pip then takes it from
+# PyPI as a dependency of the wheels and sdists.
+env:
+  SINMONTO_CORE: "sinmonto @ git+https://github.com/RuleLabs/sinmonto@2939aecf5b101c04c1df102f9863200d84efbefa"
 
 jobs:
   test:
@@ -42,6 +47,7 @@ jobs:
         run: |
           python -m venv /tmp/fresh
           /tmp/fresh/bin/python -m pip install --upgrade pip
+          /tmp/fresh/bin/pip install "$SINMONTO_CORE"  # Install sinmonto (pinned core commit)
           /tmp/fresh/bin/pip install dist/sinmonto_sqlite-*.whl dist/sinmonto_mcp-*.whl dist/sinmonto_cli-*.whl
           if [ "${{ matrix.mcp }}" = "lowest" ]; then
             /tmp/fresh/bin/pip install "mcp==2.1.0"
@@ -71,5 +77,6 @@ jobs:
         run: |
           python -m venv /tmp/fresh-sdist
           /tmp/fresh-sdist/bin/python -m pip install --upgrade pip
+          /tmp/fresh-sdist/bin/pip install "$SINMONTO_CORE"  # Install sinmonto (pinned core commit)
           /tmp/fresh-sdist/bin/pip install dist/sinmonto_sqlite-*.tar.gz dist/sinmonto_mcp-*.tar.gz dist/sinmonto_cli-*.tar.gz
           /tmp/fresh-sdist/bin/python -c "import sinmonto_sqlite, sinmonto_mcp, sinmonto_cli; print(sinmonto_sqlite.__version__, sinmonto_mcp.__version__, sinmonto_cli.__version__)"

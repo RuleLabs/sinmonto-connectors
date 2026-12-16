@@ -53,7 +53,7 @@ Depuis un clone, avec Python 3.11 ou plus récent :
 
 ```bash
 python -m venv .venv && . .venv/bin/activate
-pip install sinmonto ./packages/sinmonto-sqlite "./packages/sinmonto-mcp[sqlite]" ./packages/sinmonto-cli
+pip install "sinmonto>=0.2,<0.3" ./packages/sinmonto-sqlite "./packages/sinmonto-mcp[sqlite]" ./packages/sinmonto-cli
 cd packages/sinmonto-sqlite/tests && python -m unittest && cd -
 cd packages/sinmonto-mcp/tests && python -m unittest && cd -
 cd packages/sinmonto-cli/tests && python -m unittest && cd -
@@ -66,5 +66,6 @@ Les tests n'utilisent que `unittest` de la bibliothèque standard.
 - Licence : Apache-2.0. Copyright 2026 Clarel Gnimadi.
 - Bugs et questions : issues GitHub. Les contributions de code ne sont pas
   acceptées ; voir [`CONTRIBUTING.md`](CONTRIBUTING.md).
+- Modifications : voir [`CHANGELOG.fr.md`](CHANGELOG.fr.md).
 - Sécurité : voir [`SECURITY.md`](SECURITY.md).
 - « sinmonto » est le nom du projet ; la licence n'en accorde pas l'usage.
