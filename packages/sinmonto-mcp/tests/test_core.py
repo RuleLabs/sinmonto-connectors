@@ -588,6 +588,14 @@ class GuardLifeTest(GuardTestCase):
                 with self.assertRaises(StartupError):
                     self.guard(source)
 
+    def test_declarations_for_sinmonto_cli_are_refused(self) -> None:
+        for name, value in (("FACT_SCHEMAS", "[]"), ("ENGINE_CONFIG", "None")):
+            with self.subTest(name=name):
+                source = f"{name} = {value}\ndef register(engine, settings):\n    pass\n"
+                with self.assertRaises(StartupError) as caught:
+                    self.guard(source)
+                self.assertIn(f"defines {name}", str(caught.exception))
+
     def test_two_upstreams_cannot_expose_the_same_name(self) -> None:
         with self.assertRaises(StartupError):
             self.guard(specs=fake_specs(["read_file"]) + fake_specs(["read_file"]))

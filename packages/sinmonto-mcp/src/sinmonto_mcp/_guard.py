@@ -105,6 +105,16 @@ class Outcome:
     record: Mapping[str, Any] = field(default_factory=dict)
 
 
+#: Declarations a policy file may make for sinmonto-cli, which the guard
+#: refuses instead of ignoring them.
+_GUARD_OWNED = {
+    "FACT_SCHEMAS": "the guard builds the fact schemas from the input schemas of "
+                    "the servers' tools; remove it",
+    "ENGINE_CONFIG": "the guard uses the default engine configuration (a failing "
+                     "rule is traced and its call refused); remove it",
+}
+
+
 def load_policy(path: Path) -> Callable[..., Any]:
     """Import a policy file and return its ``register(engine, settings)``."""
     if not path.is_file():
@@ -125,6 +135,10 @@ def load_policy(path: Path) -> Callable[..., Any]:
     register = getattr(module, "register", None)
     if not callable(register):
         raise StartupError(f"policy file {path} must define register(engine, settings)")
+    # sinmonto-cli reads these declarations; here they would be ignored.
+    for name, reason in _GUARD_OWNED.items():
+        if hasattr(module, name):
+            raise StartupError(f"policy file {path} defines {name}: {reason}")
     return register
 
 

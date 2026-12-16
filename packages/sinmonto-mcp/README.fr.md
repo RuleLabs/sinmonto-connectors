@@ -338,6 +338,11 @@ redémarrer le garde. La table de configuration `[policy.settings]` est passée
 à `register(engine, settings)` (en copie privée) : un même fichier de
 politique peut servir plusieurs installations.
 
+Le garde construit lui-même le moteur : un fichier de politique qui définit
+`FACT_SCHEMAS` ou `ENGINE_CONFIG` (des déclarations que lit `sinmonto-cli`)
+est refusé au démarrage au lieu d'être ignoré. Les schémas de faits
+viennent des schémas d'entrée des outils des serveurs.
+
 ### Politiques d'exemple
 
 Dans [`examples/policies/`](examples/policies/), chacune testée :

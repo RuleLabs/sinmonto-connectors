@@ -323,6 +323,11 @@ guard. The configuration table `[policy.settings]` is passed to
 `register(engine, settings)` (as a private copy), so one policy file can
 serve several setups.
 
+The guard builds the engine itself: a policy file that defines
+`FACT_SCHEMAS` or `ENGINE_CONFIG` (declarations that `sinmonto-cli`
+reads) is refused at startup instead of being ignored. The fact schemas
+come from the input schemas of the servers' tools.
+
 ### Example policies
 
 In [`examples/policies/`](examples/policies/), each tested:
