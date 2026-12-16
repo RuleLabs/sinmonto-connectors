@@ -9,7 +9,9 @@ Settings (optional): {"review_above": "1000", "refuse_above": "10000",
 
 from decimal import Decimal
 
-from sinmonto import Effect, Field, rule
+from sinmonto import Effect, FactSchema, Field, rule
+
+FACT_SCHEMAS = [FactSchema("payment", required={"amount": "number", "country": "text"})]
 
 
 def register(engine, settings):
@@ -18,11 +20,13 @@ def register(engine, settings):
     blocked = tuple(settings.get("blocked_countries", ["XX"]))
 
     @rule(name="blocked_country", priority=100, condition=Field("country").in_(blocked),
-          engine=engine)
+          on="payment", emits=("REFUSE",), writes=(), derives=False, engine=engine)
     def blocked_country(ctx, fact):
         return Effect("REFUSE", {"reason": "blocked country"}, "blocked_country")
 
-    @rule(name="amount_limits", priority=10, condition=Field("amount") > 0, engine=engine)
+    @rule(name="amount_limits", priority=10, condition=Field("amount") > 0,
+          on="payment", emits=("APPROVE", "REVIEW", "REFUSE"), writes=(), derives=False,
+          engine=engine)
     def amount_limits(ctx, fact):
         if fact.payload.get("country") in blocked:
             return None  # already refused by blocked_country

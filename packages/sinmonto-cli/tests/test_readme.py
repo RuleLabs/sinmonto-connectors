@@ -30,8 +30,8 @@ class ReadmeTest(unittest.TestCase):
         text = run(*command[1:])
         self.assertEqual(text.returncode, 0, text.stderr)
         self.assertEqual(blocks(README, "text")[0], text.stdout)
-        as_json = run(*[a for a in command[1:] if a not in ("--format", "text")],
-                      "--omit-trace-id")
+        as_json = run(*[a for a in command[1:] if a not in ("--format", "text")])
+        self.assertEqual(as_json.returncode, 0, as_json.stderr)
         self.assertEqual(blocks(README, "json")[1], as_json.stdout)
 
     def test_batch_error_line(self) -> None:
@@ -53,7 +53,11 @@ class ReadmeTest(unittest.TestCase):
         for option in sorted(set(re.findall(r"--[a-z-]+", options))):
             with self.subTest(option=option):
                 self.assertIn(option, help_text + run("--help").stdout)
+        for option in ("--payloads", "--decimal", "--max-event-bytes", "--fail-on"):
+            self.assertIn(option, options)
+        self.assertNotIn("--omit-trace-id", options + help_text)
         self.assertIn("6  runtime error", run("--help").stdout)
+        self.assertIn("7  unknowns", run("--help").stdout)
 
 
 if __name__ == "__main__":

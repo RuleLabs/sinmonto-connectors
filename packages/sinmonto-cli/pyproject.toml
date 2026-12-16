@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sinmonto-cli"
-version = "0.1.0"
+version = "0.2.0"
 description = "The sinmonto command: evaluate sinmonto rules from a terminal, a script, a CI job or another language, with JSON in and out."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -25,10 +25,10 @@ classifiers = [
     "Typing :: Typed",
 ]
 # Standard library only, plus the engine.
-dependencies = ["sinmonto>=0.1.0,<0.2"]
+dependencies = ["sinmonto>=0.2,<0.3"]
 
 [project.optional-dependencies]
-sqlite = ["sinmonto-sqlite>=0.1.0,<0.2"]
+sqlite = ["sinmonto-sqlite>=0.2,<0.3"]
 
 [project.scripts]
 sinmonto = "sinmonto_cli._cli:main"

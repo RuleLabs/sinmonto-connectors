@@ -6,6 +6,6 @@ runs the command and reads JSON. Rules are written in a Python policy file
 (``register(engine, settings)``, the convention shared with sinmonto-mcp).
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = ["__version__"]

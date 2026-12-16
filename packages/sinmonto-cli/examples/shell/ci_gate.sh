@@ -11,6 +11,7 @@ status=$?
 case "$status" in
   0) echo "gate: passed" ;;
   1) echo "gate: at least one call is denied" ;;
+  7) echo "gate: a rule could not decide on a call (unknown)" ;;
   *) echo "gate: error, exit code $status" ;;
 esac
 exit "$status"
